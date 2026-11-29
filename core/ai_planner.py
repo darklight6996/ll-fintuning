@@ -897,8 +897,18 @@ class AIPlanner:
         # happened), it just made zero progress. Not offering an exhausted action as
         # a choice at all is a stronger, more reliable nudge than a rule buried in a
         # long system prompt.
+        # BUILD SPEC v1 DC-1 (DC-A): never GLOBALLY exhaust a dynamic/universal
+        # probe (self_script, http_probe, raw_http, browser_exec, race_probe,
+        # xxe_probe, ssrf_probe). Its retry budget is scoped per-endpoint and
+        # enforced on the concrete proposal by command_executor Gate 0 -- the
+        # planner must keep offering the engine so the model can aim it at a NEW
+        # endpoint. One-shot recon sweeps and every other action still exhaust
+        # globally here.
+        from core.action_contract import is_dynamic_probe
         exhausted_action_ids = set()
         for action_id, attempts in retry_budget_status.items():
+            if is_dynamic_probe(action_id):
+                continue
             defn = self.registry.get(action_id)
             max_r = defn.max_retries if defn else None
             if max_r is not None and attempts >= max_r:

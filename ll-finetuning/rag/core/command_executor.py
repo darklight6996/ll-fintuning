@@ -414,24 +414,63 @@ class CommandExecutor:
         # within-budget exact-repeat case.
         defn_for_budget = registry.get(action_id)
         if defn_for_budget is not None:
-            prior_attempts_by_id = sum(
-                1 for h in execution_history if h.get("action_id") == action_id
+            # BUILD SPEC v1 DC-1 (DC-A): dynamic/universal probes (self_script,
+            # http_probe, raw_http, browser_exec, race_probe, xxe_probe,
+            # ssrf_probe) are scoped by (action_id, endpoint/param), NOT globally
+            # by action_id. Exhausting an engine on endpoint A must not remove it
+            # for endpoint B. Every other action -- including the one-shot recon
+            # sweeps (subdomain_enum, port_scan, recon_scan, dir_brute) -- keeps
+            # the GLOBAL per-action_id cap. Still strictly safety-preserving: it
+            # only ever rejects, and the first attempt in each scope is allowed.
+            from core.action_contract import (
+                is_dynamic_probe, endpoint_scope_key, PER_ENDPOINT_RETRY_CAP,
             )
-            if prior_attempts_by_id >= defn_for_budget.max_retries:
-                return {
-                    "status": "rejected",
-                    "action_id": action_id,
-                    "action_identity": action_identity,
-                    "results": [],
-                    "approval_record": {"policy": approval_policy, "timestamp": time.time(), "approved_by": None},
-                    "rejection_reason": (
-                        f"Retry budget exhausted: {prior_attempts_by_id}/"
-                        f"{defn_for_budget.max_retries} prior attempt(s) for action "
-                        f"'{action_id}' (counted by action_id across all parameter "
-                        f"variations)."
-                    ),
-                    "rejection_category": "retry_budget_exhausted",
-                }
+            if is_dynamic_probe(action_id):
+                this_scope = endpoint_scope_key(
+                    action_id,
+                    getattr(proposal, "target", None),
+                    getattr(proposal, "parameters", None),
+                )
+                scope_cap = max(PER_ENDPOINT_RETRY_CAP, defn_for_budget.max_retries)
+                prior_attempts_scoped = sum(
+                    1 for h in execution_history
+                    if h.get("action_id") == action_id
+                    and h.get("endpoint_scope") == this_scope
+                )
+                if prior_attempts_scoped >= scope_cap:
+                    return {
+                        "status": "rejected",
+                        "action_id": action_id,
+                        "action_identity": action_identity,
+                        "results": [],
+                        "approval_record": {"policy": approval_policy, "timestamp": time.time(), "approved_by": None},
+                        "rejection_reason": (
+                            f"Per-endpoint retry budget exhausted: {prior_attempts_scoped}/"
+                            f"{scope_cap} prior attempt(s) for action '{action_id}' against "
+                            f"THIS endpoint/param. Try a DIFFERENT endpoint or parameter -- "
+                            f"the engine is still available elsewhere."
+                        ),
+                        "rejection_category": "retry_budget_exhausted",
+                    }
+            else:
+                prior_attempts_by_id = sum(
+                    1 for h in execution_history if h.get("action_id") == action_id
+                )
+                if prior_attempts_by_id >= defn_for_budget.max_retries:
+                    return {
+                        "status": "rejected",
+                        "action_id": action_id,
+                        "action_identity": action_identity,
+                        "results": [],
+                        "approval_record": {"policy": approval_policy, "timestamp": time.time(), "approved_by": None},
+                        "rejection_reason": (
+                            f"Retry budget exhausted: {prior_attempts_by_id}/"
+                            f"{defn_for_budget.max_retries} prior attempt(s) for action "
+                            f"'{action_id}' (counted by action_id across all parameter "
+                            f"variations)."
+                        ),
+                        "rejection_category": "retry_budget_exhausted",
+                    }
 
         # GATE 1: Registry Validation
         is_valid, typed_params, reg_err = registry.validate_proposal(proposal)

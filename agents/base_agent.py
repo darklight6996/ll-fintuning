@@ -1003,18 +1003,44 @@ class BaseAgent:
                     ),
                 }
 
+        # BUILD SPEC v1 DC-1 (DC-B): both saturation guards key on an ENDPOINT/PARAM
+        # signature in addition to their original key. A broad recon pack bundles
+        # MANY endpoints under ONE obs_id, so 3 hypotheses on endpoint A used to
+        # poison that obs_id (per-focus) or the whole vuln_class (per-class) and
+        # block legitimate work on endpoint B. Adding the endpoint dimension keeps
+        # the anti-tunnel-vision INTENT -- it still fires on genuine repetition
+        # against ONE endpoint -- without a global per-class ban. Overall thrash is
+        # handled by the stall detector, not here.
+        def _endpoint_sig(*texts):
+            from core.action_contract import endpoint_scope_key
+            blob = " ".join(t for t in texts if t)
+            return endpoint_scope_key("", blob, {})
+
+        def _hyp_sig(h):
+            return _endpoint_sig(
+                getattr(h, "description", ""),
+                getattr(h, "validation_test", ""),
+                getattr(h, "premise", "") or "",
+            )
+
+        current_sig = _endpoint_sig(
+            description, validation_test, str(params.get("premise") or description or "")
+        )
+
         # Per-focus saturation guard (observed 2026-11-21: the agent spent all 25 steps
         # on /cart, evading the per-class guard by RELABELING the class while re-citing the
-        # same evidence). Count hypotheses sharing this one's observation focus, any class.
+        # same evidence). Count hypotheses sharing this one's observation focus AND the
+        # same endpoint/param -- not merely the same (broad) obs_id.
         focus_key = frozenset(observation_ids)
         same_focus = [h for h in evidence_store.hypotheses.values()
                       if not getattr(h, "milestone", False)
-                      and frozenset(getattr(h, "observation_ids", [])) == focus_key]
+                      and frozenset(getattr(h, "observation_ids", [])) == focus_key
+                      and _hyp_sig(h) == current_sig]
         if len(same_focus) >= 3 and getattr(evidence_store, "proven_finding_count", 0) == 0:
             return {
                 "status": "rejected",
                 "rejection_reason": (
-                    f"You have formed {len(same_focus)} hypotheses on the SAME evidence/endpoint and "
+                    f"You have formed {len(same_focus)} hypotheses on the SAME endpoint/param and "
                     f"none is PROVEN -- this is tunnel vision. STOP testing this focus. Run coverage "
                     f"(endpoint_discovery / browser_probe / param_fuzz) on a DIFFERENT part of the app, "
                     f"form a hypothesis citing a DIFFERENT observation/endpoint, or propose_completion."
@@ -1023,12 +1049,14 @@ class BaseAgent:
 
         # Per-class saturation guard (observed 2026-11-21: after the probe tool was
         # spent, 7 near-identical race hypotheses were formed+refuted in a row, burning
-        # 14 steps). Once a class has several hypotheses and none is PROVEN, re-forming
-        # it is a sterile loop -- force a different test, a pivot, or completion.
+        # 14 steps). Once a class has several hypotheses ON THE SAME ENDPOINT and none is
+        # PROVEN, re-forming it there is a sterile loop -- force a different test, a pivot,
+        # or completion. A new endpoint is NOT blocked (no global per-class ban).
         if vuln_class:
             same_class = [h for h in evidence_store.hypotheses.values()
                           if getattr(h, "vuln_class", None) == vuln_class
-                          and not getattr(h, "milestone", False)]
+                          and not getattr(h, "milestone", False)
+                          and _hyp_sig(h) == current_sig]
             if len(same_class) >= 3 and getattr(evidence_store, "proven_finding_count", 0) == 0:
                 return {
                     "status": "rejected",
@@ -2129,10 +2157,20 @@ class BaseAgent:
                 exec_status = exec_result.get("status", "unknown")
                 print(f"    Execution Status: {exec_status.upper()}")
 
+                # BUILD SPEC v1 DC-1 (DC-A): record the per-endpoint scope key so
+                # Gate 0 can count a dynamic probe's retries against THIS
+                # endpoint/param only (not globally by action_id). None for
+                # non-dynamic actions, which keep the global cap.
+                from core.action_contract import is_dynamic_probe, endpoint_scope_key
+                endpoint_scope = (
+                    endpoint_scope_key(proposal.action_id, proposal.target, proposal.parameters)
+                    if is_dynamic_probe(proposal.action_id) else None
+                )
                 history_entry = {
                     "step": step_count,
                     "action_id": proposal.action_id,
                     "action_identity": exec_result.get("action_identity"),
+                    "endpoint_scope": endpoint_scope,
                     "status": exec_status,
                     "rejection_reason": exec_result.get("rejection_reason"),
                     "rejection_category": exec_result.get("rejection_category"),

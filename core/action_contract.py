@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any, Callable, Dict, List, Literal, Optional, Type
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -104,6 +105,78 @@ class AIActionProposal(BaseModel):
             encoded = repr(raw_key).encode("utf-8", errors="backslashreplace")
         return hashlib.sha256(encoded).hexdigest()[:16]
 
+
+
+# ---------------------------------------------------------------------------
+# BUILD SPEC v1 workstream DC-1 (DC-A): per-endpoint retry scoping.
+#
+# Dynamic/universal probes are the engines an agent legitimately runs against
+# MANY different endpoints/params across one run. Counting their retry budget
+# GLOBALLY by action_id (the old Gate 0 / planner-exhaustion behaviour) meant
+# that after a couple of uses on ANY endpoint the engine was permanently deleted
+# from the catalog for the rest of a 50-step run -- it could no longer be tried
+# against a brand-new endpoint. We scope their budget by (action_id,
+# endpoint/param) instead: exhausting one on endpoint A must NOT remove it for
+# endpoint B. Overall thrash is still bounded by the stall detector.
+#
+# One-shot recon SWEEPS (subdomain_enum, port_scan, recon_scan, dir_brute, ...)
+# and every other action keep the GLOBAL per-action_id cap: re-running a
+# whole-surface sweep is genuine waste, not "a different endpoint".
+DYNAMIC_PROBE_ACTIONS = frozenset({
+    "self_script", "http_probe", "raw_http", "browser_exec",
+    "race_probe", "xxe_probe", "ssrf_probe",
+})
+
+# Per-(action, endpoint/param) retry cap for dynamic probes. Deliberately higher
+# than the typed engines' default max_retries (2) and self_script's (4): the goal
+# is "more retries, scoped per endpoint," NOT infinite. Cross-endpoint thrash is
+# still caught by the stall detector (MAX_STEPS_WITHOUT_PROGRESS in base_agent).
+PER_ENDPOINT_RETRY_CAP = 6
+
+_SCOPE_PATH_RE = re.compile(r"/[a-z0-9][a-z0-9._\-/]*", re.IGNORECASE)
+_SCOPE_PARAMEQ_RE = re.compile(r"([a-zA-Z][\w\-]*)\s*=")
+_SCOPE_PARAM_NAME_KEYS = ("param", "parameter", "name", "field")
+
+
+def is_dynamic_probe(action_id: Optional[str]) -> bool:
+    """True for the universal/dynamic probes whose retry budget is scoped
+    per-endpoint rather than globally by action_id (DC-A)."""
+    return bool(action_id) and action_id in DYNAMIC_PROBE_ACTIONS
+
+
+def endpoint_scope_key(action_id: Optional[str], target: Any, parameters: Any) -> str:
+    """
+    Stable identity for "the SAME engine against the SAME endpoint/param".
+
+    The key is built from the endpoint PATHS and PARAMETER NAMES found in the
+    target plus the string parameter VALUES -- NOT from the full script/body as
+    an opaque blob. So a model re-running a failing self_script (or raw_http,
+    ssrf_probe, ...) against the SAME endpoint+param shares one key and is capped,
+    while a genuinely NEW endpoint/param gets a fresh budget. Returns a JSON-safe,
+    hashable string so it can be stored in execution-history entries and compared
+    directly in Gate 0.
+    """
+    parts: List[str] = [str(target or "")]
+    for v in (parameters or {}).values():
+        if isinstance(v, str):
+            parts.append(v)
+        elif isinstance(v, (list, dict)):
+            try:
+                parts.append(json.dumps(v, default=str, sort_keys=True))
+            except Exception:
+                parts.append(repr(v))
+    blob = " ".join(parts).lower()
+    paths = sorted(set(_SCOPE_PATH_RE.findall(blob)))
+    pnames = set(m.lower() for m in _SCOPE_PARAMEQ_RE.findall(blob))
+    for k in _SCOPE_PARAM_NAME_KEYS:
+        val = (parameters or {}).get(k)
+        if isinstance(val, str) and val.strip():
+            pnames.add(val.strip().lower())
+    return "|".join([
+        str(action_id or ""),
+        ",".join(paths),
+        ",".join(sorted(pnames)),
+    ])
 
 
 def action_is_unlocked(defn, open_vuln_classes, any_suspicion_exists: bool) -> bool:

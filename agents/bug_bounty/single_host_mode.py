@@ -145,38 +145,45 @@ def build_single_host_bug_bounty_registry(allow_scanners: bool = True) -> Action
     # SUBDOMAIN_ENUM/PORT_SCAN exclusion above).
     from agents.common.recon_primitive import RECON_SCAN, build_recon_scan_single_host
     registry.register(RECON_SCAN, build_recon_scan_single_host)
-    # Self-scripting is OPT-IN (runs model-written code): registered only when
-    # the operator sets PENTEST_ENABLE_SELF_SCRIPTING=1.
+    # BUILD SPEC v1 DC-1 (DC-J): the DETERMINISTIC typed engines register
+    # REGARDLESS of PENTEST_ENABLE_SELF_SCRIPTING. Without this, an operator who
+    # hadn't set that flag could not test smuggling, DOM XSS, races, XXE, or SSRF
+    # at all -- the flag was hiding whole vuln CLASSES, not just arbitrary code.
+    # This is safe now that E1/E3 gate every engine by risk tier and E2 routes it
+    # through the egress proxy AT EXECUTION TIME: registration != unrestricted
+    # execution. Only the arbitrary-code self_script stays behind the opt-in flag.
+    #
+    # Shape C: raw-socket HTTP primitive (request smuggling / cache poisoning /
+    # Host-header). A single-connection timing/marker probe, quieter than the
+    # loud scanners -- NOT gated by allow_scanners.
+    from agents.common.raw_http_authoring import RAW_HTTP, build_raw_http
+    registry.register(RAW_HTTP, build_raw_http)
+    # Shape D: browser execution probe (DOM/reflected/stored XSS via real JS run).
+    from agents.common.browser_exec_authoring import BROWSER_EXEC, build_browser_exec
+    registry.register(BROWSER_EXEC, build_browser_exec)
+    # Shape B reliable engine: race / limit-overrun (sequential control vs concurrent, robust CSRF).
+    from agents.common.race_authoring import RACE_PROBE, build_race_probe
+    registry.register(RACE_PROBE, build_race_probe)
+    # Class-sweep deterministic engines (2026-11-25): control-vs-attack, OBJECTIVE
+    # verdict oracles for two classes that previously had no typed engine at all --
+    # XXE and SSRF were only reachable via self_script's own hand-rolled logic,
+    # which is exactly what produced the live false-positive earlier work flagged
+    # (self_script claimed "response changed" on two different XML-parser errors,
+    # neither ever reaching real app logic).
+    from agents.common.xxe_authoring import XXE_PROBE, build_xxe_probe
+    registry.register(XXE_PROBE, build_xxe_probe)
+    from agents.common.ssrf_authoring import SSRF_PROBE, build_ssrf_probe
+    registry.register(SSRF_PROBE, build_ssrf_probe)
+    # Authoring + running a nuclei template is scanner-class; keep it behind the
+    # allow_scanners switch so a no-automation program never gets it.
+    if allow_scanners:
+        from agents.common.nuclei_authoring import NUCLEI_TEMPLATE, build_nuclei_template
+        registry.register(NUCLEI_TEMPLATE, build_nuclei_template)
+    # Self-scripting is OPT-IN (runs ARBITRARY model-written code): registered
+    # only when the operator sets PENTEST_ENABLE_SELF_SCRIPTING=1.
     from agents.common.self_scripting import SELF_SCRIPT, build_self_script, self_scripting_enabled
     if self_scripting_enabled():
         registry.register(SELF_SCRIPT, build_self_script)
-        # Shape C: raw-socket HTTP primitive (request smuggling / cache poisoning /
-        # Host-header). Model-authored like self_script, gated by the same switch
-        # (NOT allow_scanners: a single-connection timing/marker probe, quieter than
-        # the loud scanners).
-        from agents.common.raw_http_authoring import RAW_HTTP, build_raw_http
-        registry.register(RAW_HTTP, build_raw_http)
-        # Shape D: browser execution probe (DOM/reflected/stored XSS via real JS run).
-        from agents.common.browser_exec_authoring import BROWSER_EXEC, build_browser_exec
-        registry.register(BROWSER_EXEC, build_browser_exec)
-        # Shape B reliable engine: race / limit-overrun (sequential control vs concurrent, robust CSRF).
-        from agents.common.race_authoring import RACE_PROBE, build_race_probe
-        registry.register(RACE_PROBE, build_race_probe)
-        # Class-sweep deterministic engines (2026-11-25): control-vs-attack, OBJECTIVE
-        # verdict oracles for the two classes previously had no typed engine at all --
-        # XXE and SSRF were only reachable via self_script's own hand-rolled logic,
-        # which is exactly what produced the live false-positive this task's own
-        # instructions flagged (self_script claimed "response changed" on two
-        # different XML-parser errors, neither ever reaching real app logic).
-        from agents.common.xxe_authoring import XXE_PROBE, build_xxe_probe
-        registry.register(XXE_PROBE, build_xxe_probe)
-        from agents.common.ssrf_authoring import SSRF_PROBE, build_ssrf_probe
-        registry.register(SSRF_PROBE, build_ssrf_probe)
-        # Authoring + running a nuclei template is scanner-class; gate it with the
-        # same allow_scanners switch so a no-automation program never gets it.
-        if allow_scanners:
-            from agents.common.nuclei_authoring import NUCLEI_TEMPLATE, build_nuclei_template
-            registry.register(NUCLEI_TEMPLATE, build_nuclei_template)
     # bounty_platform_recon is OPT-IN (calls a third-party platform with the
     # operator's own credentials), independent of allow_scanners/self-scripting
     # -- it's engagement setup (program scope/policy), not a target probe, so
