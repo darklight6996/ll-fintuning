@@ -34,6 +34,40 @@ import os
 import sys
 
 
+# DC-C: session cookies/headers for this run (reuse a login carried from a prior step).
+_SESSION_COOKIES = {}
+_SESSION_HEADERS = {}
+
+
+def _import_session_auth():
+    try:
+        from agents.common.session_auth import load_session_auth, merge_headers
+    except Exception:
+        _root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        if _root not in sys.path:
+            sys.path.insert(0, _root)
+        from agents.common.session_auth import load_session_auth, merge_headers
+    return load_session_auth, merge_headers
+
+
+def _merge_session_headers(base_headers):
+    """Return base_headers with captured session auth folded in (base wins)."""
+    try:
+        _, merge = _import_session_auth()
+        return merge(base_headers, _SESSION_HEADERS, _SESSION_COOKIES)
+    except Exception:
+        return dict(base_headers or {})
+
+
+def _load_session(cookies_b64, headers_b64):
+    global _SESSION_COOKIES, _SESSION_HEADERS
+    try:
+        load, _ = _import_session_auth()
+        _SESSION_COOKIES, _SESSION_HEADERS = load(cookies_b64, headers_b64)
+    except Exception:
+        _SESSION_COOKIES, _SESSION_HEADERS = {}, {}
+
+
 def _import_oob():
     """Import the shared OOB client whether run as a script or imported as a module."""
     try:
@@ -92,6 +126,7 @@ def run_oob(target, method, attack_body, content_type, headers, timeout, client=
         import requests
         hdrs = dict(headers or {})
         hdrs.setdefault("Content-Type", content_type or "application/xml")
+        hdrs = _merge_session_headers(hdrs)  # DC-C: reuse captured session
         requests.request(method, target, data=body.encode("utf-8"), headers=hdrs, timeout=timeout)
     except Exception:
         pass
@@ -125,6 +160,7 @@ def run(target, method, control_body, attack_body, content_type, expect_marker, 
 
     hdrs = dict(headers or {})
     hdrs.setdefault("Content-Type", content_type or "application/xml")
+    hdrs = _merge_session_headers(hdrs)  # DC-C: reuse captured session
     try:
         control_resp = requests.request(method, target, data=control_body.encode("utf-8"),
                                          headers=hdrs, timeout=timeout)
@@ -196,7 +232,10 @@ def main(argv=None):
                          "the attack body's {OOB} placeholder and confirm via an observed interaction. "
                          "Uses core/tools/oob_client.py.")
     ap.add_argument("--oob-timeout", type=int, default=20, help="Seconds to poll the OOB service.")
+    ap.add_argument("--cookies", default=None, help="DC-C: base64 JSON session cookies (reuse a login).")
+    ap.add_argument("--headers", default=None, help="DC-C: base64 JSON session/auth headers.")
     a = ap.parse_args(argv)
+    _load_session(a.cookies, a.headers)  # DC-C
     try:
         attack_body = base64.b64decode(a.attack_body_b64).decode("utf-8", "replace")
         headers = json.loads(base64.b64decode(a.headers_b64).decode("utf-8", "replace")) if a.headers_b64 else {}

@@ -26,10 +26,42 @@ beyond COUNT (hard-capped).
 import argparse
 import base64
 import json
+import os
 import re
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+
+# DC-C: session cookies/headers for this run (reuse a login carried from a prior step).
+_SESSION_COOKIES = {}
+_SESSION_HEADERS = {}
+
+
+def _load_session(cookies_b64, headers_b64):
+    global _SESSION_COOKIES, _SESSION_HEADERS
+    try:
+        try:
+            from agents.common.session_auth import load_session_auth
+        except Exception:
+            _root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            if _root not in sys.path:
+                sys.path.insert(0, _root)
+            from agents.common.session_auth import load_session_auth
+        _SESSION_COOKIES, _SESSION_HEADERS = load_session_auth(cookies_b64, headers_b64)
+    except Exception:
+        _SESSION_COOKIES, _SESSION_HEADERS = {}, {}
+
+
+def _apply_session_to(session):
+    """Prime a requests.Session with captured cookies/headers (reuse a login)."""
+    try:
+        if _SESSION_COOKIES:
+            session.cookies.update(_SESSION_COOKIES)
+        if _SESSION_HEADERS:
+            session.headers.update(_SESSION_HEADERS)
+    except Exception:
+        pass
+    return session
 
 _CSRF_NAMES = r"(?:csrf|csrf_token|csrfmiddlewaretoken|_token|token|authenticity_token|nonce)"
 
@@ -64,7 +96,7 @@ def _success(resp, marker):
 
 
 def _sequential(requests, target, prime_url, params, method, count, marker, timeout):
-    s = requests.Session()
+    s = _apply_session_to(requests.Session())
     ok = 0
     for _ in range(count):
         try:
@@ -81,7 +113,7 @@ def _sequential(requests, target, prime_url, params, method, count, marker, time
 
 
 def _concurrent(requests, target, prime_url, params, method, count, marker, timeout):
-    s = requests.Session()
+    s = _apply_session_to(requests.Session())
     try:
         tok = _extract_token(s.get(prime_url, timeout=timeout).text)
     except Exception:
@@ -153,7 +185,10 @@ def main(argv=None):
     ap.add_argument("--count", type=int, default=20)
     ap.add_argument("--success-marker", default=None)
     ap.add_argument("--timeout", type=int, default=10)
+    ap.add_argument("--cookies", default=None, help="DC-C: base64 JSON session cookies (reuse a login).")
+    ap.add_argument("--headers", default=None, help="DC-C: base64 JSON session/auth headers.")
     a = ap.parse_args(argv)
+    _load_session(a.cookies, a.headers)  # DC-C
     try:
         params = json.loads(base64.b64decode(a.params_b64).decode("utf-8", "replace"))
         if not isinstance(params, dict):

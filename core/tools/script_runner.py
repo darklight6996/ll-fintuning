@@ -101,13 +101,34 @@ def _emit(signal: dict):
     print(json.dumps({"vuln_signal": signal}))
 
 
-def _limits():
-    """preexec_fn: cap CPU, address space, and file size (0 = no writes)."""
+# DC-H: the sandbox limits must stay IN FORCE but be FUNCTIONAL. The old
+# RLIMIT_CPU=10 killed legit slow/blind/timing scripts early (they can run up to
+# the 40s wall-clock budget), and RLIMIT_FSIZE=0 broke any library that touches a
+# temp file (a benign write to the isolated temp cwd, not an escape). We keep the
+# caps -- just size them to the real budget: CPU tracks the wall-clock timeout and
+# file writes are allowed but BOUNDED (not unlimited). Address space stays 512MB.
+_FSIZE_CAP_BYTES = 16 * 1024 * 1024   # 16MB: temp-file-using libs work; not unbounded
+_AS_CAP_BYTES = 512 * 1024 * 1024     # 512MB memory ceiling (unchanged)
+_OUTPUT_TAIL_CHARS = 2000             # DC-H: non-vuln_signal captured output tail (was 400)
+
+
+def _resource_limit_spec(cpu_seconds: int, fsize_bytes: int = _FSIZE_CAP_BYTES):
+    """The (RLIMIT_name, (soft, hard)) tuples _limits() applies. Factored out so
+    the computed budget is unit-testable without a POSIX `resource` module."""
+    return [
+        ("RLIMIT_CPU", (int(cpu_seconds), int(cpu_seconds))),
+        ("RLIMIT_AS", (_AS_CAP_BYTES, _AS_CAP_BYTES)),
+        ("RLIMIT_FSIZE", (int(fsize_bytes), int(fsize_bytes))),
+    ]
+
+
+def _limits(cpu_seconds: int = 40):
+    """preexec_fn (POSIX only): cap CPU (to the wall-clock budget), address space,
+    and file size (bounded, non-zero so temp-file libs work)."""
     try:
         import resource
-        resource.setrlimit(resource.RLIMIT_CPU, (10, 10))               # 10s CPU
-        resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024,) * 2)  # 512MB mem
-        resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))              # cannot write files
+        for name, (soft, hard) in _resource_limit_spec(cpu_seconds):
+            resource.setrlimit(getattr(resource, name), (soft, hard))
         os.setsid()                                                    # own group for clean kill
     except Exception:
         pass
@@ -160,7 +181,7 @@ del _install_egress_guard
 """
 
 
-def run(code: str, target: str, timeout: int):
+def run(code: str, target: str, timeout: int, cookies_b64: str = None, headers_b64: str = None):
     ok, reason = screen(code)
     if not ok:
         _emit({"confirmed": False, "vuln_class": "self_script", "rejected": True,
@@ -191,9 +212,18 @@ def run(code: str, target: str, timeout: int):
         "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
         "PENTEST_EGRESS_PROXY", "PENTEST_EGRESS_PROXY_HOST",
         "PENTEST_EGRESS_PROXY_PORT", "PENTEST_EGRESS_TIMEOUT",
+        # DC-C: pass the captured session so the model's probe can reuse it
+        # (e.g. json.loads(base64.b64decode(os.environ["PENTEST_SESSION_COOKIES"]))).
+        # Still routed through the SAME egress proxy -- no new network reach.
+        "PENTEST_SESSION_COOKIES", "PENTEST_SESSION_HEADERS",
     ):
         if _ekey in os.environ:
             env[_ekey] = os.environ[_ekey]
+    # An explicit --cookies/--headers overrides the inherited env for this run.
+    if cookies_b64:
+        env["PENTEST_SESSION_COOKIES"] = cookies_b64
+    if headers_b64:
+        env["PENTEST_SESSION_HEADERS"] = headers_b64
     if os.name == "nt":
         # Windows' resolver (ws2_32.dll) needs SystemRoot to find its DNS/hosts
         # config; without it getaddrinfo() fails for every hostname. This adds
@@ -210,7 +240,10 @@ def run(code: str, target: str, timeout: int):
         proc = subprocess.run(
             [sys.executable, "-I", script_path],  # -I isolates env; NO -S so the venv's requests/urllib3 import works
             cwd=tmpdir, env=env, capture_output=True, text=True,
-            timeout=timeout, preexec_fn=_limits if os.name == "posix" else None,
+            timeout=timeout,
+            # DC-H: CPU limit tracks the wall-clock budget (not a fixed 10s) so a
+            # legit slow/blind/timing script is not killed early.
+            preexec_fn=(lambda: _limits(timeout)) if os.name == "posix" else None,
         )
         out = (proc.stdout or "")
         # Prefer a vuln_signal the script printed itself.
@@ -232,7 +265,10 @@ def run(code: str, target: str, timeout: int):
                     print(json.dumps({"vuln_signal": obj}))
                     return
         # Otherwise capture the run as a non-finding observation.
-        tail = (out[-400:] if out else (proc.stderr or "")[-400:]).replace("\n", " ")
+        # DC-H: keep a much larger tail (2000, was 400) so earlier diagnostic
+        # output the model needs to fix its probe is not hidden.
+        tail = (out[-_OUTPUT_TAIL_CHARS:] if out
+                else (proc.stderr or "")[-_OUTPUT_TAIL_CHARS:]).replace("\n", " ")
         _emit({"confirmed": False, "vuln_class": "self_script",
                "summary": f"Self-script ran against {target!r} (exit {proc.returncode}); it did not emit a "
                           f"confirmed verdict. Output tail: {tail!r}"})
@@ -254,7 +290,11 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Sandboxed runner for model-written Python probes.")
     ap.add_argument("--code-b64", required=True, help="base64-encoded Python source.")
     ap.add_argument("--target", default="", help="Authorized in-scope target the probe addresses.")
-    ap.add_argument("--timeout", type=int, default=20)
+    ap.add_argument("--timeout", type=int, default=40)
+    ap.add_argument("--cookies", default=None,
+                    help="DC-C: base64 JSON of session cookies to expose to the probe (reuse a login).")
+    ap.add_argument("--headers", default=None,
+                    help="DC-C: base64 JSON of session/auth headers to expose to the probe.")
     args = ap.parse_args(argv)
     try:
         code = base64.b64decode(args.code_b64).decode("utf-8", "replace")
@@ -264,9 +304,9 @@ def main(argv=None):
     timeout = args.timeout
     egress_to = os.environ.get("PENTEST_EGRESS_TIMEOUT", "").strip()
     if egress_to.isdigit() and int(egress_to) > 0:
-        # Mediated egress timeout governs (must not be undercut by --timeout 20)
+        # Mediated egress timeout governs (must not be undercut by --timeout)
         timeout = max(timeout, int(egress_to))
-    run(code, args.target, max(1, min(timeout, 300)))
+    run(code, args.target, max(1, min(timeout, 300)), cookies_b64=args.cookies, headers_b64=args.headers)
 
 
 if __name__ == "__main__":

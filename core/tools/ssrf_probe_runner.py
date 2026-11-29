@@ -41,6 +41,43 @@ def _emit(sig):
     print(json.dumps({"vuln_signal": sig}))
 
 
+# DC-C: session cookies/headers for this run (reuse a login carried from a prior
+# step); populated in main() from --cookies/--headers or the inherited env.
+_SESSION_COOKIES = {}
+_SESSION_HEADERS = {}
+
+
+def _import_session_auth():
+    try:
+        from agents.common.session_auth import load_session_auth, merge_headers
+    except Exception:
+        _root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        if _root not in sys.path:
+            sys.path.insert(0, _root)
+        from agents.common.session_auth import load_session_auth, merge_headers
+    return load_session_auth, merge_headers
+
+
+def _apply_session(kwargs):
+    """Fold captured session auth into a requests kwargs dict (model/content-type
+    headers win; a Cookie is added only if absent)."""
+    try:
+        _, merge = _import_session_auth()
+        kwargs["headers"] = merge(kwargs.get("headers"), _SESSION_HEADERS, _SESSION_COOKIES)
+    except Exception:
+        pass
+    return kwargs
+
+
+def _load_session(cookies_b64, headers_b64):
+    global _SESSION_COOKIES, _SESSION_HEADERS
+    try:
+        load, _ = _import_session_auth()
+        _SESSION_COOKIES, _SESSION_HEADERS = load(cookies_b64, headers_b64)
+    except Exception:
+        _SESSION_COOKIES, _SESSION_HEADERS = {}, {}
+
+
 def _import_oob():
     """Import the shared OOB client whether this runner is executed as a script
     (script dir on sys.path) or imported as core.tools.ssrf_probe_runner."""
@@ -110,6 +147,7 @@ def run_oob(target, method, param, body_template, content_type, attack_template,
             kwargs["data"] = body.encode("utf-8")
             kwargs["headers"] = {"Content-Type": content_type or "application/json"}
             url = target
+        _apply_session(kwargs)  # DC-C: reuse captured session
         requests.request(method, url, **kwargs)
     except Exception:
         pass
@@ -144,6 +182,7 @@ def run(target, method, param, control_value, attack_value, body_template, conte
             kwargs["data"] = body.encode("utf-8")
             kwargs["headers"] = {"Content-Type": content_type or "application/json"}
             url = target
+        _apply_session(kwargs)  # DC-C: reuse captured session
         try:
             return requests.request(method, url, **kwargs), None
         except Exception as exc:
@@ -220,7 +259,10 @@ def main(argv=None):
     ap.add_argument("--attack-template", default=None,
                     help="Optional attack value/body with a {OOB} placeholder for the callback URL; "
                          "if omitted in --oob mode the minted URL is used as the attack value.")
+    ap.add_argument("--cookies", default=None, help="DC-C: base64 JSON session cookies (reuse a login).")
+    ap.add_argument("--headers", default=None, help="DC-C: base64 JSON session/auth headers.")
     a = ap.parse_args(argv)
+    _load_session(a.cookies, a.headers)  # DC-C
     if a.oob:
         run_oob(a.target, a.method, a.param, a.body_template, a.content_type,
                 a.attack_template, a.oob_timeout)

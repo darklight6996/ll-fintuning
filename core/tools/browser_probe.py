@@ -175,6 +175,7 @@ def run(url, timeout_ms, max_pages=_CRAWL_MAX_PAGES):
     js_endpoints = set()
     params = set()
     pages_crawled = []
+    captured_cookies = {}   # DC-C: session cookies the crawl accumulated (read-only)
 
     for p in _params_of(url):
         params.add(p)
@@ -255,6 +256,17 @@ def run(url, timeout_ms, max_pages=_CRAWL_MAX_PAGES):
                     pages_crawled.append(u)
                     _harvest(page, u, host, endpoints, forms, js_endpoints, params)
 
+            # DC-C: harvest the session cookies the context now holds, so a session
+            # (even an unauthenticated one the server set) can be reused by later
+            # probes. Read-only -- browser_probe never logs in or submits forms.
+            try:
+                for c in (ctx.cookies() or []):
+                    name, value = c.get("name"), c.get("value")
+                    if name is not None and value is not None:
+                        captured_cookies[str(name)] = str(value)
+            except Exception:
+                pass
+
             browser.close()
     except Exception as e:
         _emit({"vuln_signal": {
@@ -274,6 +286,9 @@ def run(url, timeout_ms, max_pages=_CRAWL_MAX_PAGES):
         "js_endpoints": sorted(js_endpoints)[:_HARVEST_CAP],
         "parameters": sorted(params)[:_HARVEST_CAP],
         "pages_crawled": pages_crawled,
+        # DC-C: surfaced so base_agent captures it into EvidenceStore.session_auth
+        # and later probes reuse the session automatically.
+        "session_cookies": captured_cookies,
         "vuln_signal": {
             "confirmed": False, "vuln_class": "coverage",
             "summary": (f"Browser coverage of {host}: crawled {len(pages_crawled)} page(s); "

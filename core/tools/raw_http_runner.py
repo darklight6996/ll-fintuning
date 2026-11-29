@@ -26,6 +26,7 @@ SAFETY (detection-only):
 import argparse
 import base64
 import json
+import os
 import socket
 import ssl
 import sys
@@ -38,6 +39,49 @@ _FAST = 2.0  # a control returning below this many seconds is "prompt"
 
 def _emit(sig):
     print(json.dumps({"vuln_signal": sig}))
+
+
+def _load_session(cookies_b64, headers_b64):
+    """DC-C: resolve session cookies/headers (explicit arg else inherited env)."""
+    try:
+        try:
+            from agents.common.session_auth import load_session_auth
+        except Exception:
+            _root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            if _root not in sys.path:
+                sys.path.insert(0, _root)
+            from agents.common.session_auth import load_session_auth
+        return load_session_auth(cookies_b64, headers_b64)
+    except Exception:
+        return {}, {}
+
+
+def _inject_session(raw: bytes, cookies, headers) -> bytes:
+    """DC-C: fold captured session auth into model-authored raw bytes WITHOUT
+    clobbering byte-exact control: only ADD a header the request does not already
+    carry (case-insensitive), and only when a clear CRLFCRLF header terminator is
+    present (otherwise the bytes are left untouched)."""
+    if not cookies and not headers:
+        return raw
+    sep = b"\r\n\r\n"
+    idx = raw.find(sep)
+    if idx == -1:
+        return raw  # don't risk corrupting a request with no clear header block
+    head, body = raw[:idx], raw[idx:]
+    lines = head.split(b"\r\n")
+    if not lines:
+        return raw
+    existing = {ln.split(b":", 1)[0].strip().lower() for ln in lines[1:] if b":" in ln}
+    additions = []
+    for k, v in (headers or {}).items():
+        if k.encode("latin-1", "replace").lower() not in existing:
+            additions.append(f"{k}: {v}".encode("latin-1", "replace"))
+    if cookies and b"cookie" not in existing:
+        cookie_val = "; ".join(f"{k}={v}" for k, v in cookies.items())
+        additions.append(("Cookie: " + cookie_val).encode("latin-1", "replace"))
+    if not additions:
+        return raw
+    return b"\r\n".join(lines + additions) + body
 
 
 def _parse_target(target):
@@ -100,12 +144,16 @@ def _send_once(host, port, tls, raw_bytes, timeout):
                 pass
 
 
-def run(target, payload, control, marker, timeout):
+def run(target, payload, control, marker, timeout, cookies=None, headers=None):
     host, port, tls = _parse_target(target)
     if not host:
         _emit({"confirmed": False, "vuln_class": "request-smuggling",
                "summary": f"Could not parse a host from target {target!r}."})
         return
+    # DC-C: reuse a captured session (only adds absent headers; byte-exact otherwise).
+    payload = _inject_session(payload, cookies, headers)
+    if control is not None:
+        control = _inject_session(control, cookies, headers)
 
     p_elapsed, p_data, p_timeout, p_err = _send_once(host, port, tls, payload, timeout)
     if p_err:
@@ -156,12 +204,15 @@ def main(argv=None):
     ap.add_argument("--control-b64", default=None)
     ap.add_argument("--marker", default=None)
     ap.add_argument("--timeout", type=int, default=10)
+    ap.add_argument("--cookies", default=None, help="DC-C: base64 JSON session cookies (reuse a login).")
+    ap.add_argument("--headers", default=None, help="DC-C: base64 JSON session/auth headers.")
     args = ap.parse_args(argv)
     timeout = max(3, min(args.timeout, 15))
     payload = base64.b64decode(args.payload_b64)
     control = base64.b64decode(args.control_b64) if args.control_b64 else None
+    _cookies, _headers = _load_session(args.cookies, args.headers)  # DC-C
     try:
-        run(args.target, payload, control, args.marker, timeout)
+        run(args.target, payload, control, args.marker, timeout, cookies=_cookies, headers=_headers)
     except Exception as e:
         _emit({"confirmed": False, "vuln_class": "request-smuggling",
                "summary": f"Raw-HTTP runner error: {type(e).__name__}: {e}."})

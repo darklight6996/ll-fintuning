@@ -154,6 +154,37 @@ class BaseAgent:
         except Exception:
             return {}
 
+    def _capture_session_auth(self, parsed_facts, evidence_store) -> None:
+        """DC-C: if an observation surfaced a captured session (browser_probe
+        emits `session_cookies`; a self_script login can emit `session_cookies` /
+        `session_headers` in its output or vuln_signal), store it in the
+        EvidenceStore and export it to the process env so every SUBSEQUENT probe
+        subprocess (run with os.environ.copy()) reuses the session instead of
+        re-authenticating. Best-effort: never raises into the loop."""
+        if not isinstance(parsed_facts, dict):
+            return
+        try:
+            sources = [parsed_facts]
+            sig = parsed_facts.get("vuln_signal")
+            if isinstance(sig, dict):
+                sources.append(sig)
+            cookies, headers = {}, {}
+            for src in sources:
+                c = src.get("session_cookies")
+                h = src.get("session_headers")
+                if isinstance(c, dict):
+                    cookies.update({str(k): str(v) for k, v in c.items()})
+                if isinstance(h, dict):
+                    headers.update({str(k): str(v) for k, v in h.items()})
+            if not cookies and not headers:
+                return
+            evidence_store.set_session_auth(cookies=cookies or None, headers=headers or None)
+            from agents.common.session_auth import export_env
+            all_cookies, all_headers = evidence_store.get_session_auth()
+            export_env(all_cookies, all_headers)
+        except Exception:
+            pass
+
     _MODEL_AUTHORED_ACTIONS = {"self_script", "nuclei_template"}
 
     # Shared rigor vocabulary (factored out 2026-11-26 so _confirmation_strength
@@ -2224,6 +2255,9 @@ class BaseAgent:
                         )
                         evidence_store.add_observation(obs)
                         new_observations.append(obs)
+                        # DC-C: capture any session the model just established so
+                        # the NEXT probe reuses it (auto-wired via inherited env).
+                        self._capture_session_auth(parsed_facts, evidence_store)
 
                     if new_observations:
                         last_progress_step = step_count

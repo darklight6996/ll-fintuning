@@ -397,6 +397,30 @@ class EvidenceStore(BaseModel):
     # other mode uses.
     surface_map: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     coverage_ledger: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    # DC-C (shared session/cookie state across tools): the authenticated session
+    # the agent captured (from a browser_probe crawl or a self_script login), so a
+    # session established once is reused by every subsequent probe instead of each
+    # isolated subprocess hitting 401s. {"cookies": {...}, "headers": {...}}. Pure
+    # transport state -- never a Finding, never widens scope/egress.
+    session_auth: Dict[str, Dict[str, str]] = Field(default_factory=dict)
+
+    def set_session_auth(self, cookies: Optional[Dict[str, str]] = None,
+                         headers: Optional[Dict[str, str]] = None, merge: bool = True) -> None:
+        """Store/merge captured session cookies and auth headers. merge=True keeps
+        prior entries and overlays the new ones (a later login refreshes a cookie
+        without dropping others); merge=False replaces."""
+        cur_cookies = dict(self.session_auth.get("cookies") or {}) if merge else {}
+        cur_headers = dict(self.session_auth.get("headers") or {}) if merge else {}
+        if cookies:
+            cur_cookies.update({str(k): str(v) for k, v in cookies.items()})
+        if headers:
+            cur_headers.update({str(k): str(v) for k, v in headers.items()})
+        self.session_auth = {"cookies": cur_cookies, "headers": cur_headers}
+
+    def get_session_auth(self) -> "tuple[Dict[str, str], Dict[str, str]]":
+        """Return (cookies, headers) captured so far (empty dicts if none)."""
+        return (dict(self.session_auth.get("cookies") or {}),
+                dict(self.session_auth.get("headers") or {}))
 
     def add_surface_entry(self, endpoint_key: str, **fields: Any) -> Dict[str, Any]:
         """Upsert a surface-map entry (dedup by endpoint_key): later calls

@@ -46,7 +46,7 @@ def _root_cause(exc_text):
     return (lines[0][:200] if lines else "unknown browser failure")
 
 
-def run(url, marker, detector, click_selector, timeout_ms):
+def run(url, marker, detector, click_selector, timeout_ms, cookies=None, headers=None):
     try:
         from playwright.sync_api import sync_playwright
     except Exception:
@@ -71,7 +71,16 @@ def run(url, marker, detector, click_selector, timeout_ms):
             if _egress:
                 _launch_kwargs["proxy"] = {"server": _egress}
             browser = pw.chromium.launch(**_launch_kwargs)
-            ctx = browser.new_context(ignore_https_errors=True)
+            # DC-C: carry a captured session into the browser context (reuse a login).
+            _ctx_kwargs = dict(ignore_https_errors=True)
+            if headers:
+                _ctx_kwargs["extra_http_headers"] = dict(headers)
+            ctx = browser.new_context(**_ctx_kwargs)
+            if cookies:
+                try:
+                    ctx.add_cookies([{"name": k, "value": v, "url": url} for k, v in cookies.items()])
+                except Exception:
+                    pass
             page = ctx.new_page()
 
             def _on_dialog(d):
@@ -155,10 +164,21 @@ def main(argv=None):
     ap.add_argument("--detector-b64", default=None)
     ap.add_argument("--click-selector", default=None)
     ap.add_argument("--timeout-ms", type=int, default=15000)
+    ap.add_argument("--cookies", default=None, help="DC-C: base64 JSON session cookies (reuse a login).")
+    ap.add_argument("--headers", default=None, help="DC-C: base64 JSON session/auth headers.")
     args = ap.parse_args(argv)
     detector = base64.b64decode(args.detector_b64).decode("utf-8", "replace") if args.detector_b64 else None
     try:
-        run(args.url, args.marker, detector, args.click_selector, max(3000, min(args.timeout_ms, 25000)))
+        from agents.common.session_auth import load_session_auth as _load
+    except Exception:
+        _root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        if _root not in sys.path:
+            sys.path.insert(0, _root)
+        from agents.common.session_auth import load_session_auth as _load
+    _cookies, _headers = _load(args.cookies, args.headers)
+    try:
+        run(args.url, args.marker, detector, args.click_selector, max(3000, min(args.timeout_ms, 25000)),
+            cookies=_cookies, headers=_headers)
     except Exception as e:
         _emit({"confirmed": False, "vuln_class": "xss",
                "summary": f"browser_exec internal error: {_root_cause(str(e))}"})

@@ -122,6 +122,30 @@ def _redact(text):
 
 _UA = "Mozilla/5.0 (compatible; ll-hunter/1.0; authorized-assessment)"
 
+# DC-C: session cookies/headers for this run (reuse a login carried from a prior
+# step). Populated in main() from --cookies/--headers or the inherited env.
+_SESSION_HEADERS = {}
+
+
+def _req_headers():
+    """Base request headers + any captured session auth (session loses to an
+    explicit UA)."""
+    h = dict(_SESSION_HEADERS)
+    h["User-Agent"] = _UA
+    return h
+
+
+def _import_session_auth():
+    try:
+        from agents.common.session_auth import load_session_auth, merge_headers
+    except Exception:
+        import os as _os
+        _root = _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
+        if _root not in sys.path:
+            sys.path.insert(0, _root)
+        from agents.common.session_auth import load_session_auth, merge_headers
+    return load_session_auth, merge_headers
+
 
 def _opener():
     ctx = ssl.create_default_context()
@@ -132,7 +156,7 @@ def _opener():
 
 def _fetch(url, timeout):
     """Return (status, body, elapsed_seconds) or (None, '', elapsed) on error."""
-    req = urllib.request.Request(url, headers={"User-Agent": _UA})
+    req = urllib.request.Request(url, headers=_req_headers())
     t0 = time.monotonic()
     try:
         with _opener().open(req, timeout=timeout) as r:
@@ -166,7 +190,7 @@ def _fetch_no_redirect(url, timeout):
     """Single GET, redirects NOT followed. Returns (status, location) or
     (None, None) on error -- used only by the open-redirect oracle, which
     needs the raw Location header rather than the page it points to."""
-    req = urllib.request.Request(url, headers={"User-Agent": _UA})
+    req = urllib.request.Request(url, headers=_req_headers())
     try:
         with _no_redirect_opener().open(req, timeout=timeout) as r:
             return r.status, r.headers.get("Location")
@@ -431,7 +455,19 @@ def main(argv=None):
     ap.add_argument("--port", type=int, default=443, help="Port for raw mode (default 443).")
     ap.add_argument("--timeout", type=float, default=10.0)
     ap.add_argument("--max-requests", type=int, default=12, help="Hard cap on total requests (auto mode).")
+    ap.add_argument("--cookies", default=None, help="DC-C: base64 JSON session cookies to send (reuse a login).")
+    ap.add_argument("--headers", default=None, help="DC-C: base64 JSON session/auth headers to send.")
     args = ap.parse_args(argv)
+
+    # DC-C: resolve session auth (explicit arg, else inherited env) and fold it
+    # into every request this run makes.
+    global _SESSION_HEADERS
+    try:
+        _load, _merge = _import_session_auth()
+        _cookies, _headers = _load(args.cookies, args.headers)
+        _SESSION_HEADERS = _merge({}, _headers, _cookies)
+    except Exception:
+        _SESSION_HEADERS = {}
 
     try:
         if args.mode == "raw":
