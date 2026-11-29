@@ -17,7 +17,7 @@ import os
 import sys
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from core.action_contract import ActionDefinition
 
@@ -29,20 +29,37 @@ class XXEProbeParams(BaseModel):
     model_config = {"extra": "forbid"}
     target: str = Field(..., description="The authorized XML-accepting endpoint URL.")
     hypothesis: str = Field(..., description="One line: what the entity should disclose/reach if vulnerable.")
-    control_body: str = Field(..., description="A WELL-FORMED XML request body matching the app's real schema "
-                                               "(no DOCTYPE/entity) -- must be a body this endpoint ACTUALLY "
-                                               "accepts, or the verdict can never be proven.")
+    control_body: Optional[str] = Field(None, description="A WELL-FORMED XML request body matching the app's real "
+                                               "schema (no DOCTYPE/entity) -- must be a body this endpoint ACTUALLY "
+                                               "accepts, or the verdict can never be proven. Required in-band; not "
+                                               "used in --oob mode.")
     attack_body: str = Field(..., description="The SAME XML shape, with a DOCTYPE/external or internal entity "
                                               "injected (e.g. <!DOCTYPE foo [<!ENTITY xxe SYSTEM "
                                               "\"file:///etc/hostname\">]>) whose value is referenced in a field "
-                                              "that gets echoed back or otherwise disclosed.")
+                                              "that gets echoed back or otherwise disclosed. For --oob mode, point "
+                                              "the external entity's SYSTEM URL at the {OOB} placeholder (e.g. "
+                                              "<!ENTITY xxe SYSTEM \"{OOB}\">).")
     expect_marker: Optional[str] = Field(None, description="A content signature that ONLY appears if the entity "
                                                            "resolved (e.g. the known content of the file/URL "
-                                                           "referenced). Required for a PROVEN verdict -- without "
-                                                           "it the engine can only report a lead.")
+                                                           "referenced). Required for a PROVEN in-band verdict -- "
+                                                           "without it the engine can only report a lead. Not used "
+                                                           "in --oob mode.")
+    oob: bool = Field(False, description="Out-of-band confirmation for BLIND XXE (no in-band marker possible): the "
+                                         "attack_body must put a {OOB} placeholder in the external entity's SYSTEM "
+                                         "URL; a resulting interaction = objective PROVEN, none = a lead.")
     content_type: Optional[str] = Field("application/xml", description="Content-Type header (default application/xml).")
     method: Optional[str] = Field("POST", description="HTTP method (default POST).")
     headers: Optional[Dict[str, str]] = Field(None, description="Extra headers (e.g. a required Accept header).")
+
+    @model_validator(mode="after")
+    def _require_in_band_values(self):
+        if not self.oob and self.control_body is None:
+            raise ValueError("xxe_probe in-band mode requires control_body (or set oob=true for "
+                             "out-of-band confirmation).")
+        if self.oob and "{OOB}" not in (self.attack_body or ""):
+            raise ValueError("xxe_probe oob mode requires a {OOB} placeholder in attack_body's external "
+                             "entity SYSTEM URL (e.g. <!ENTITY xxe SYSTEM \"{OOB}\">).")
+        return self
 
 
 XXE_PROBE = ActionDefinition(
@@ -72,13 +89,17 @@ XXE_PROBE = ActionDefinition(
 def build_xxe_probe(params: XXEProbeParams) -> List[List[str]]:
     argv = [sys.executable, XXE_RUNNER, "--target", params.target,
             "--method", params.method or "POST",
-            "--control-body-b64", base64.b64encode(params.control_body.encode("utf-8")).decode("ascii"),
             "--attack-body-b64", base64.b64encode(params.attack_body.encode("utf-8")).decode("ascii"),
             "--content-type", params.content_type or "application/xml"]
-    if params.expect_marker:
-        argv += ["--expect-marker", params.expect_marker]
     if params.headers:
         argv += ["--headers-b64", base64.b64encode(json.dumps(params.headers).encode("utf-8")).decode("ascii")]
+    if params.oob:
+        argv += ["--oob"]
+    else:
+        argv += ["--control-body-b64",
+                 base64.b64encode(params.control_body.encode("utf-8")).decode("ascii")]
+        if params.expect_marker:
+            argv += ["--expect-marker", params.expect_marker]
     return [argv]
 
 

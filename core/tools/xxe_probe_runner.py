@@ -30,7 +30,74 @@ verdict OBJECTIVELY from both responses, same pattern as race_probe_runner.py.
 import argparse
 import base64
 import json
+import os
 import sys
+
+
+def _import_oob():
+    """Import the shared OOB client whether run as a script or imported as a module."""
+    try:
+        from core.tools.oob_client import get_oob_client, OOBUnavailable
+    except Exception:
+        _root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        if _root not in sys.path:
+            sys.path.insert(0, _root)
+        from core.tools.oob_client import get_oob_client, OOBUnavailable
+    return get_oob_client, OOBUnavailable
+
+
+def _oob_signal(interactions, timeout, host, unavailable_reason=None):
+    """vuln_signal for an OOB XXE attempt, from the poll result ONLY (blind XXE's
+    only objective proof is the target resolving the external entity out-of-band)."""
+    if unavailable_reason:
+        return {"confirmed": False, "vuln_class": "xxe", "severity": "low", "strength": "lead",
+                "summary": f"OOB channel unavailable ({unavailable_reason}); cannot attempt "
+                           f"out-of-band confirmation. Treat as a lead.",
+                "evidence": f"oob_host={host}"}
+    if interactions:
+        it = interactions[0]
+        return {"confirmed": True, "vuln_class": "xxe", "severity": "high",
+                "summary": "XXE CONFIRMED out-of-band: the target resolved the injected external entity "
+                           f"and made an outbound {it.protocol.upper()} request to the unique OOB host -- "
+                           "objective proof the XML parser processed the external entity.",
+                "evidence": f"oob interaction: protocol={it.protocol}, source={it.source}, "
+                            f"timestamp={it.timestamp}, host={host}"}
+    return {"confirmed": False, "vuln_class": "xxe", "severity": "low", "strength": "lead",
+            "summary": f"No out-of-band interaction on the unique callback host within {timeout}s. "
+                       "The external entity did not (observably) resolve; stays a lead.",
+            "evidence": f"oob_host={host}, no_interaction_within={timeout}s"}
+
+
+def run_oob(target, method, attack_body, content_type, headers, timeout, client=None):
+    """OOB XXE confirmation: mint a unique callback host, substitute it into the
+    attack body's {OOB} placeholder (the external-entity SYSTEM URL), fire
+    best-effort, then poll for an interaction attributable to our token."""
+    get_oob_client, OOBUnavailable = _import_oob()
+    client = client or get_oob_client()
+    try:
+        tok = client.mint()
+    except OOBUnavailable as exc:
+        _emit(_oob_signal([], timeout, host="(unminted)", unavailable_reason=str(exc)))
+        return
+
+    if not attack_body or "{OOB}" not in attack_body:
+        _emit({"confirmed": False, "vuln_class": "xxe", "severity": "low", "strength": "lead",
+               "summary": "OOB mode needs an attack body containing a {OOB} placeholder in the external "
+                          "entity's SYSTEM URL (e.g. <!ENTITY xxe SYSTEM \"{OOB}\">). Treat as a lead.",
+               "evidence": f"oob_host={tok.host}"})
+        return
+    body = attack_body.replace("{OOB}", tok.url)
+
+    try:
+        import requests
+        hdrs = dict(headers or {})
+        hdrs.setdefault("Content-Type", content_type or "application/xml")
+        requests.request(method, target, data=body.encode("utf-8"), headers=hdrs, timeout=timeout)
+    except Exception:
+        pass
+
+    interactions = client.poll(tok.token, timeout=timeout)
+    _emit(_oob_signal(interactions, timeout, host=tok.host))
 
 _XML_PARSER_ERROR_SIGNATURES = (
     "saxparseexception", "content is not allowed in prolog",
@@ -118,17 +185,33 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Deterministic XXE confirmation engine (control vs attack XML body).")
     ap.add_argument("--target", required=True)
     ap.add_argument("--method", default="POST")
-    ap.add_argument("--control-body-b64", required=True)
+    ap.add_argument("--control-body-b64", default=None)
     ap.add_argument("--attack-body-b64", required=True)
     ap.add_argument("--content-type", default="application/xml")
     ap.add_argument("--expect-marker", default=None)
     ap.add_argument("--headers-b64", default=None)
     ap.add_argument("--timeout", type=int, default=10)
+    ap.add_argument("--oob", action="store_true",
+                    help="Out-of-band confirmation for blind XXE: inject a unique OOB callback host into "
+                         "the attack body's {OOB} placeholder and confirm via an observed interaction. "
+                         "Uses core/tools/oob_client.py.")
+    ap.add_argument("--oob-timeout", type=int, default=20, help="Seconds to poll the OOB service.")
     a = ap.parse_args(argv)
     try:
-        control_body = base64.b64decode(a.control_body_b64).decode("utf-8", "replace")
         attack_body = base64.b64decode(a.attack_body_b64).decode("utf-8", "replace")
         headers = json.loads(base64.b64decode(a.headers_b64).decode("utf-8", "replace")) if a.headers_b64 else {}
+    except Exception as exc:
+        _emit({"confirmed": False, "vuln_class": "xxe", "summary": f"bad input: {exc}"})
+        return
+    if a.oob:
+        run_oob(a.target, a.method, attack_body, a.content_type, headers, a.oob_timeout)
+        return
+    if a.control_body_b64 is None:
+        _emit({"confirmed": False, "vuln_class": "xxe",
+               "summary": "in-band mode needs --control-body-b64 (or use --oob)."})
+        return
+    try:
+        control_body = base64.b64decode(a.control_body_b64).decode("utf-8", "replace")
     except Exception as exc:
         _emit({"confirmed": False, "vuln_class": "xxe", "summary": f"bad input: {exc}"})
         return

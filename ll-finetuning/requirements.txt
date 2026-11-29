@@ -29,6 +29,7 @@ tiktoken
 tqdm
 numpy
 dnspython  # pure-Python DNS records for core/tools/recon_scan_runner.py (optional at runtime: falls back to stdlib A-record lookup if absent)
+cryptography  # RSA/AES for the D2 OOB interactsh client (core/tools/oob_client.py); optional at runtime: OOB confirmation emits a visible 'oob unavailable' lead if absent
 
 # Testing
 pytest
