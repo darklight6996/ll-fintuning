@@ -406,6 +406,29 @@ _REASONING_ONLY_INSTRUCTION = (
 # any other code fences the model's prose might contain.
 _ACTION_BLOCK_RE = re.compile(r"```[ \t]*action[ \t]*\r?\n(.*?)```", re.DOTALL | re.IGNORECASE)
 
+# DC-D (BUILD SPEC v1 DC-2): conservative-but-large context window assumed for an
+# OpenRouter backend when no explicit *_NUM_CTX override is set. Most OpenRouter
+# models (incl. Nemotron) are >=128K; never silently fall back to the 16K Ollama
+# default for a large-context backend. Override with PLANNER_NUM_CTX / OPENROUTER_NUM_CTX.
+_OPENROUTER_DEFAULT_NUM_CTX = 131072
+
+
+def _tail_slice(text: str, max_chars: int = 12000) -> str:
+    """Return at most max_chars of `text`, keeping the TAIL (the ```action block
+    and a reasoning conclusion live at the end). When the head is dropped, a short
+    marker discloses it so nothing looks silently complete."""
+    s = str(text or "")
+    if len(s) <= max_chars:
+        return s
+    return "...[earlier text omitted; tail kept]...\n" + s[-max_chars:]
+
+# DC-G (BUILD SPEC v1 DC-2): when slicing a long model response for the normalizer
+# or for Call 2 of reason-then-format, keep the TAIL -- the ```action block (and a
+# reasoning conclusion) live at the END of the response, so a head-slice [:4000]
+# routinely cut the decision off. ~12K chars of tail covers a multi-line
+# self_script/raw_http payload without blowing the normalizer's own input budget.
+_TAIL_SLICE_CHARS = 12000
+
 
 class AIPlanner:
     """
@@ -418,6 +441,10 @@ class AIPlanner:
 
     MAX_JSON_RETRIES = 3
     MAX_HISTORY_STEPS = 8
+    # DC-E: how many times, within one decide_next(), the model may page in the
+    # full content of an older observation (read-only get_observation) before we
+    # require it to commit to a real decision. Bounds an evidence-reading loop.
+    MAX_GET_OBSERVATION_EXPANSIONS = 3
 
     def __init__(
         self,
@@ -478,7 +505,9 @@ class AIPlanner:
                 if reasoning_text and reasoning_text.strip():
                     prior_reasoning_block = (
                         "=== YOUR OWN REASONING (free-form first pass over this exact state) ===\n"
-                        f"{reasoning_text.strip()[:4000]}\n\n"
+                        # DC-G: keep the TAIL (the conclusion), not a head-slice that
+                        # cuts the decision off a long reasoning pass.
+                        f"{_tail_slice(reasoning_text.strip(), _TAIL_SLICE_CHARS)}\n\n"
                         "Base your JSON decision below on the reasoning above -- convert its "
                         "conclusion into the matching structured fields; do not re-derive it from "
                         "scratch or contradict it without a clearly stated reason."
@@ -508,7 +537,9 @@ class AIPlanner:
         raw_output: Optional[str] = None
         last_error: Optional[str] = None
 
-        for attempt in range(self.MAX_JSON_RETRIES):
+        attempt = 0
+        served_observations = 0
+        while attempt < self.MAX_JSON_RETRIES:
             raw_output = self.chat_assistant.generate_raw(
                 prompt=prompt,
                 max_new_tokens=3072,  # generous; reasoning prose + the action block both fit
@@ -518,6 +549,18 @@ class AIPlanner:
                 # validation in command_executor.py remains authoritative.
                 action_id_choices=[a.action_id for a in self.registry.list_actions()],
             )
+
+            # DC-E: READ-ONLY get_observation. If the model asked to page in the
+            # full content of an observation, serve it IN-PLANNER (inject the
+            # content, re-ask) rather than returning a proposal to the executor.
+            # It never executes anything and does NOT consume a JSON-parse retry;
+            # bounded by MAX_GET_OBSERVATION_EXPANSIONS to prevent a read loop.
+            if served_observations < self.MAX_GET_OBSERVATION_EXPANSIONS:
+                served_block = self._maybe_serve_get_observation(raw_output, evidence_store)
+                if served_block is not None:
+                    prompt += served_block
+                    served_observations += 1
+                    continue
 
             # EXTRACTION PIPELINE (#13), fail-safe, in order:
             # 1. Deterministic parse of the ```action block (prose ignored).
@@ -549,6 +592,7 @@ class AIPlanner:
                     f"'decision' and, for propose_action, a registered 'action_id'. Reasoning prose "
                     f"outside the block is fine and ignored."
                 )
+            attempt += 1
 
         # 4. ALL paths failed -- reject with a clear error. NEVER fabricate an
         #    action or silently drop the model's decision.
@@ -611,16 +655,106 @@ class AIPlanner:
             "Convert the action the assistant chose in the text below into ONE compact JSON object "
             "with keys: decision, action_id, target, parameters, rationale, confidence. Output ONLY "
             "the JSON object -- no prose, no code fence.\n\n--- assistant response ---\n"
-            + str(raw)[:4000]
+            # DC-G: slice the TAIL -- the ```action block (and any long multi-line
+            # self_script/raw_http payload) lives at the END of the response, so a
+            # head-slice routinely cut the block the normalizer is meant to convert.
+            + _tail_slice(raw, _TAIL_SLICE_CHARS)
         )
         try:
             return client.generate_raw(
                 prompt=convert_prompt,
-                max_new_tokens=512,
+                # DC-G: raised from 512 so a long raw_request/code payload isn't
+                # truncated mid-JSON in the normalizer's own output.
+                max_new_tokens=2048,
                 system_prompt="You convert a free-form action decision into one strict JSON object.",
             )
         except Exception:
             return None
+
+    def _maybe_serve_get_observation(self, raw_output: str, evidence_store) -> Optional[str]:
+        """DC-E: if the model's ```action block is a read-only get_observation
+        request, return a prompt-appendable block containing the requested
+        observation content (paginated/field-select). Returns None when the block
+        is NOT a get_observation call, so the normal extraction pipeline runs.
+
+        Serviced entirely in the planner -- it is never returned to the executor
+        and never runs anything. The content comes from evidence_store, which is
+        written at the storage boundary AFTER blind-scrubbing (agents/base_agent.py
+        builds each Observation from already-scrubbed stdout/stderr), so nothing
+        unscrubbed can reach the prompt through this path."""
+        try:
+            block = self._extract_action_block(raw_output)
+            data = self._parse_action_block_text(block) if block else None
+        except Exception:
+            data = None
+        if not isinstance(data, dict):
+            return None
+        aid = str(data.get("action_id") or data.get("decision") or "").strip().lower()
+        if aid != "get_observation":
+            return None
+        params = data.get("parameters") if isinstance(data.get("parameters"), dict) else {}
+
+        def _pick(*keys, default=None):
+            for src in (params, data):
+                for k in keys:
+                    if k in src and src[k] not in (None, ""):
+                        return src[k]
+            return default
+
+        obs_id = str(_pick("obs_id", "observation_id", default="")).strip()
+        field = str(_pick("field", default="stdout")).strip().lower()
+        try:
+            offset = int(_pick("offset", default=0))
+        except (TypeError, ValueError):
+            offset = 0
+        try:
+            limit = int(_pick("limit", default=6000))
+        except (TypeError, ValueError):
+            limit = 6000
+        limit = max(500, min(limit, 20000))
+        return self._render_full_observation(evidence_store, obs_id, field, offset, limit)
+
+    def _render_full_observation(self, evidence_store, obs_id, field, offset, limit) -> str:
+        """Render one observation's full (paginated) content as a prompt block."""
+        obs = getattr(evidence_store, "observations", {}).get(obs_id)
+        if obs is None:
+            available = ", ".join(list(getattr(evidence_store, "observations", {}).keys())[-12:])
+            return (
+                f"\n\n=== get_observation: UNKNOWN obs_id {obs_id!r} ===\n"
+                f"No such observation. Cite one of the obs_id values shown in OBSERVATIONS "
+                f"(most recent: {available or 'none'}). Then make your decision.\n"
+            )
+        if field in ("facts", "parsed_facts"):
+            import json as _json
+            try:
+                body = _json.dumps(getattr(obs, "parsed_facts", {}) or {}, indent=2, default=str)
+            except Exception:
+                body = str(getattr(obs, "parsed_facts", {}))
+        elif field == "stderr":
+            body = str(getattr(obs, "raw_stderr", "") or "")
+        elif field == "all":
+            import json as _json
+            try:
+                facts = _json.dumps(getattr(obs, "parsed_facts", {}) or {}, default=str)
+            except Exception:
+                facts = str(getattr(obs, "parsed_facts", {}))
+            body = (f"[stdout]\n{getattr(obs, 'raw_stdout', '') or ''}\n"
+                    f"[stderr]\n{getattr(obs, 'raw_stderr', '') or ''}\n"
+                    f"[parsed_facts]\n{facts}")
+        else:
+            field = "stdout"
+            body = str(getattr(obs, "raw_stdout", "") or "")
+
+        total = len(body)
+        page = body[offset:offset + limit]
+        end = offset + len(page)
+        more = ""
+        if end < total:
+            more = (f"\n...[{total - end} more chars; request again with "
+                    f"offset={end} to continue]")
+        header = (f"\n\n=== get_observation [{obs.obs_id}] action={obs.action_id} "
+                  f"field={field} chars {offset}-{end} of {total} ===\n")
+        return header + page + more + "\n(Now make your decision in a ```action block.)\n"
 
     def _parse_proposal(self, raw: str) -> AIActionProposal:
         """
@@ -756,7 +890,9 @@ class AIPlanner:
             action_id=data.get("action_id"),
             target=data.get("target") or str(getattr(self.scope, "target", "local")),
             parameters=params,
-            rationale=str(data.get("rationale", ""))[:500],
+            # DC-E: raised from 500 -- the rationale is the model's own stated
+            # reasoning for the action; truncating it at 500 discarded the "why".
+            rationale=str(data.get("rationale", ""))[:4000],
             confidence=_conf,
         )
         return proposal
@@ -1145,7 +1281,10 @@ class AIPlanner:
         # budget per shown step, derived from the real context window), and when
         # output is abbreviated that is stated explicitly with a reference to the
         # full stored step results.
-        recent_history = execution_history[-self.MAX_HISTORY_STEPS:]
+        # DC-E: the history window SCALES with the active context budget (DC-D)
+        # instead of a flat 8 steps, which on a 50-step run dropped steps 1-41
+        # even on a 128K backend. MAX_HISTORY_STEPS is the floor.
+        recent_history = execution_history[-self._history_steps():]
         per_step = max(200, self._render_budgets()["history"] // max(1, len(recent_history)))
         hist_lines = []
         for i, entry in enumerate(recent_history):
@@ -1158,8 +1297,13 @@ class AIPlanner:
             elif entry.get("results"):
                 results = entry["results"]
                 if isinstance(results, list) and results:
-                    first = results[0]
-                    raw = str(first.get("stdout", ""))
+                    # DC-E: concatenate stdout from ALL result entries, not just
+                    # results[0] -- a multi-command step's later outputs were
+                    # silently dropped. Budget is shared across this step's results.
+                    raw = "\n".join(
+                        str(r.get("stdout", "")) for r in results
+                        if isinstance(r, dict) and r.get("stdout")
+                    )
                     if len(raw) > per_step:
                         stdout = raw[:per_step]
                         trunc = (f" ...[abbreviated; {len(raw) - per_step} more chars in "
@@ -1180,13 +1324,16 @@ class AIPlanner:
         # a live run that confirmed 2 hypotheses and recorded 0 findings).
         confirmed_unpromoted_ids = {h.hyp_id for h in confirmed_unpromoted}
         hyp_lines = []
+        # DC-E: render the FULL hypothesis description -- the old [:100] cut off the
+        # specific endpoint/param/premise the model needs to act on and to cite in
+        # record_finding ("copied verbatim from ACTIVE HYPOTHESES below").
         for hyp in evidence_store.hypotheses.values():
             if hyp.status in ("open", "validating"):
-                hyp_lines.append(f"  [{hyp.hyp_id}] {hyp.status}: {hyp.description[:100]}")
+                hyp_lines.append(f"  [{hyp.hyp_id}] {hyp.status}: {hyp.description}")
             elif hyp.hyp_id in confirmed_unpromoted_ids:
                 hyp_lines.append(
                     f"  [{hyp.hyp_id}] CONFIRMED (no Finding yet -- call record_finding on this "
-                    f"hyp_id): {hyp.description[:100]}"
+                    f"hyp_id): {hyp.description}"
                 )
         active_hypotheses = "\n".join(hyp_lines) if hyp_lines else "  (none)"
         if getattr(self, "_hyp_steer_note", ""):
@@ -1314,11 +1461,13 @@ class AIPlanner:
                 parts.append("techniques: " + ", ".join(available_action_ids[:10]))
 
             query = " ; ".join(p for p in parts if p).strip()
-            # Keep this tight: a concise hint, not a wall of prose. A long block
-            # here both eats the prompt budget and gives a small model text to
-            # get lost echoing (observed live 2026-11-16). 700 chars keeps the
-            # top methodology hit without crowding out the decision instruction.
-            advice = get_technique_advisor().advise(query, rag_k=2, yaml_k=1, max_chars=700)
+            # DC-F (BUILD SPEC v1 DC-2): deliver ACTUAL methodology, not a ~100-word
+            # teaser. The old (rag_k=2, yaml_k=1, max_chars=700) capped the whole
+            # knowledge block so tightly it never carried a scenario's steps/tools/
+            # payloads. rag_k/yaml_k are raised and max_chars SCALES with the active
+            # context budget (DC-D) so a large backend gets real playbook detail.
+            kb_chars = self._knowledge_budget()
+            advice = get_technique_advisor().advise(query, rag_k=4, yaml_k=2, max_chars=kb_chars)
 
             # Deterministic payload pack (2026-11-25 4-repo harvest, asset 8) for
             # the single strongest candidate class -- same "suspected:" signal
@@ -1397,13 +1546,57 @@ class AIPlanner:
     # IDs 16-20 present in the SAME list one layer below the cut -- audit S1).
 
     def _context_tokens(self) -> int:
-        """Actual configured model context window, in tokens. Reads the SAME env
-        the live Ollama backend uses (OLLAMA_NUM_CTX, default 16384); never
-        assumes a documented-but-unconfigured larger window."""
+        """Context window of the ACTIVE backend, in tokens.
+
+        DC-D (BUILD SPEC v1 DC-2): the budget must match whichever backend is
+        actually serving this run -- an OpenRouter/Nemotron run has a 128K-200K
+        window, so capping the whole evidence section at ~8K (the old
+        OLLAMA_NUM_CTX default) starved the model of its own evidence. Resolution
+        order, most-specific first:
+          1. PLANNER_NUM_CTX   -- explicit planner override (any backend), wins.
+          2. OPENROUTER_NUM_CTX -- the OpenRouter window, when that backend is used.
+          3. OpenRouter active (OPENROUTER_API_KEY set) -> a large default, NEVER
+             the 16K Ollama figure. Fail-safe to a conservative-but-large window.
+          4. OLLAMA_NUM_CTX    -- the env the live Ollama backend reads (default 16384).
+        """
+        def _as_int(name):
+            v = os.environ.get(name)
+            if v:
+                try:
+                    return max(2048, int(v))
+                except (TypeError, ValueError):
+                    return None
+            return None
+
+        explicit = _as_int("PLANNER_NUM_CTX")
+        if explicit is not None:
+            return explicit
+
+        if self._active_backend_is_openrouter():
+            return _as_int("OPENROUTER_NUM_CTX") or _OPENROUTER_DEFAULT_NUM_CTX
+
+        # Not an OpenRouter run: an OPENROUTER_NUM_CTX override still applies if set.
+        openrouter_override = _as_int("OPENROUTER_NUM_CTX")
+        if openrouter_override is not None:
+            return openrouter_override
+
         try:
             return max(2048, int(os.environ.get("OLLAMA_NUM_CTX", "16384")))
         except (TypeError, ValueError):
             return 16384
+
+    def _active_backend_is_openrouter(self) -> bool:
+        """True when the run is served by OpenRouter. Primary signal is the live
+        chat_assistant's resolved backend (authoritative); falls back to the env
+        the LLMService itself reads to decide (OPENROUTER_API_KEY)."""
+        try:
+            svc = self.chat_assistant._get_llm_router()
+            backend = getattr(svc, "_backend", None) or getattr(svc, "mode", None)
+            if backend:
+                return str(backend).lower() == "openrouter"
+        except Exception:
+            pass
+        return bool(os.environ.get("OPENROUTER_API_KEY"))
 
     def _render_budgets(self) -> Dict[str, int]:
         """Per-section CHARACTER budgets for the evidence-bearing prompt sections,
@@ -1419,6 +1612,26 @@ class AIPlanner:
             "observations": int(evidence_chars * 0.30),
             "history": int(evidence_chars * 0.20),
         }
+
+    def _history_steps(self) -> int:
+        """How many recent execution-history steps to render, scaled to the active
+        context window (DC-E). Floored at MAX_HISTORY_STEPS so small-context runs
+        behave as before; grows with a large backend so a 50-step run isn't shown
+        only its last 8 steps."""
+        return max(self.MAX_HISTORY_STEPS, self._context_tokens() // 2048)
+
+    def _knowledge_budget(self) -> int:
+        """Character budget for the retrieved technique/methodology block (DC-F),
+        scaled to the active context window. Floored at 2500 (enough for a
+        scenario's steps+tools+payloads) and capped so methodology informs the
+        decision without crowding it out."""
+        return int(min(6000, max(2500, 2500 + (self._context_tokens() - 16384) // 64)))
+
+    def _observation_limit(self) -> int:
+        """How many recent observations to list by default, scaled to context
+        (DC-E). Pinned recon/discovery observations are shown IN ADDITION, so a
+        citable obs_id can never scroll out of view (see _format_observations)."""
+        return max(10, self._context_tokens() // 1024)
 
     @staticmethod
     def _integer_series(values):
@@ -1483,38 +1696,64 @@ class AIPlanner:
                 f"{remaining} more NOT rendered (complete set of {total} retained "
                 f"in EvidenceStore; do NOT treat this as the full set)")
 
-    def _format_observations(self, evidence_store, limit: int = 10) -> str:
-        """
-        List the most recent observations with their real obs_id, so the planner has
-        something concrete to cite in form_hypothesis / record_validation. Capped to
-        the most recent `limit` to keep prompt size bounded on long runs -- older
-        observations are still fully available via discovered_facts (C5) and findings.
+    _PINNED_OBS_PHASES = frozenset({"recon", "endpoint_discovery", "enum", "enumeration"})
 
-        Per-observation stdout render length is now BUDGET-AWARE (BUILD SPEC v1):
-        each recent observation gets an equal share of the observations render
-        budget (derived from the real context window) instead of a flat 150-char
-        cut that routinely sliced off meaningful evidence before the model saw it.
-        When an excerpt is abbreviated, that is stated explicitly and the obs_id
-        (already shown on the line) is the reference to the full stored stdout.
+    def _format_observations(self, evidence_store, limit: Optional[int] = None) -> str:
+        """
+        List observations with their real obs_id, so the planner has something
+        concrete to cite in form_hypothesis / record_validation.
+
+        DC-E (BUILD SPEC v1 DC-2): form_hypothesis/record_validation REQUIRE citing
+        an obs_id verbatim, so dropping older observations was self-defeating. Two
+        changes:
+          * the window SCALES with the active context budget (DC-D) instead of a
+            flat 10;
+          * any PINNED observation (recon / endpoint_discovery phase) is ALWAYS
+            shown, even when older than the window, so a citable obs_id can never
+            scroll out of view. The model can also pull the FULL content of ANY
+            observation on demand via a get_observation action (see the note below).
+
+        Per-observation stdout render length stays BUDGET-AWARE: each shown
+        observation gets an equal share of the observations render budget; when an
+        excerpt is abbreviated that is stated, and get_observation returns the rest.
         """
         obs_list = list(evidence_store.observations.values())
         if not obs_list:
             return "  (no observations recorded yet)"
+        if limit is None:
+            limit = self._observation_limit()
         recent = obs_list[-limit:]
-        per_obs = max(200, self._render_budgets()["observations"] // max(1, len(recent)))
+        recent_ids = {o.obs_id for o in recent}
+        # Pinned (recon/discovery) observations older than the window are prepended
+        # so their obs_id remains citable no matter how long the run gets.
+        pinned = [
+            o for o in obs_list
+            if o.obs_id not in recent_ids
+            and (str(getattr(o, "phase", "") or "").lower() in self._PINNED_OBS_PHASES)
+        ]
+        shown = pinned + recent
+        per_obs = max(200, self._render_budgets()["observations"] // max(1, len(shown)))
         lines = []
-        for obs in recent:
+        for obs in shown:
             raw = (obs.raw_stdout or "").strip().replace("\n", " ")
             if len(raw) > per_obs:
                 excerpt = raw[:per_obs]
-                tail = f" ...[abbreviated; full stdout in observation {obs.obs_id}]"
+                tail = f" ...[abbreviated; call get_observation(obs_id='{obs.obs_id}') for the full stdout]"
             else:
                 excerpt = raw
                 tail = ""
+            pin = " [PINNED recon/discovery]" if obs.obs_id not in recent_ids else ""
             lines.append(
-                f"  [{obs.obs_id}] action={obs.action_id} exit_code={obs.exit_code} "
+                f"  [{obs.obs_id}]{pin} action={obs.action_id} exit_code={obs.exit_code} "
                 f"stdout: {excerpt!r}{tail}"
             )
+        lines.append(
+            "  (To read the FULL content of ANY observation above -- including an "
+            "abbreviated or older one -- end your reply with a ```action block whose "
+            "action_id is get_observation and parameters {\"obs_id\": \"<id>\", "
+            "\"field\": \"stdout|stderr|facts|all\", \"offset\": <int>, \"limit\": <int>}. "
+            "It is READ-ONLY, runs nothing, and does not consume a step.)"
+        )
         return "\n".join(lines)
 
     # ------------------------------------------------------------------

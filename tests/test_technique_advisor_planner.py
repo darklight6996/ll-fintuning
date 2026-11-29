@@ -52,7 +52,8 @@ def test_advisor_formats_both_sources(monkeypatch):
     out = adv.advise("sqli")
     assert "sqlmap --crawl" in out
     assert "Web SQLi scenario" in out
-    assert "Methodology templates:" in out and "Reference technique notes:" in out
+    # DC-F relabeled the methodology header to describe its now-richer content.
+    assert "Methodology templates" in out and "Reference technique notes:" in out
 
 
 def test_advisor_truncates_to_budget(monkeypatch):
