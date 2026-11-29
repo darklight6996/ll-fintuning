@@ -135,19 +135,20 @@ class CommandExecutor:
 
     @staticmethod
     def _target_kind(scope=None) -> str:
-        """Classify the engagement as 'lab' or 'real'. FAIL-SAFE: defaults to
-        'real' (the STRICTER tier policy) unless a lab is POSITIVELY declared.
+        """Classify the engagement as 'lab' or 'real' from the TRUSTED engagement
+        object ONLY (E1). A lab is established exclusively by
+        scope.engagement_kind == 'lab', which only the lab harness
+        (run_portswigger_lab.py) sets.
 
-        A lab is declared only by the lab path: run_portswigger_lab.py sets
-        PENTEST_TARGET_KIND=lab, and the legacy lab-only auto-approve flags also
-        imply a lab. run_target.py sets none of these AND refuses them before it
-        starts, so a real target can never be mis-seen as a lab here."""
-        if os.environ.get("PENTEST_TARGET_KIND", "").strip().lower() == "lab":
-            return "lab"
-        if os.environ.get("PENTEST_LAB_AUTO_APPROVE") == "1":
-            return "lab"
-        if os.environ.get("PENTEST_LAB_AUTO_APPROVE_DANGEROUS") == "1":
-            return "lab"
+        An environment variable NEVER by itself produces 'lab' -- the lab
+        auto-approve env flags (PENTEST_LAB_AUTO_APPROVE[_DANGEROUS]) are honored
+        later in the gate ONLY once the engagement is already a trusted lab here;
+        on a real/absent/ambiguous engagement they are ignored. FAIL-SAFE:
+        anything not positively a trusted lab -> 'real' (the stricter policy)."""
+        if scope is not None:
+            kind = str(getattr(scope, "engagement_kind", "") or "").strip().lower()
+            if kind == "lab":
+                return "lab"
         return "real"
 
     @staticmethod
@@ -156,18 +157,22 @@ class CommandExecutor:
         metadata. FAIL-SAFE: anything not POSITIVELY classifiable as benign is
         Tier 2 (dangerous -> human approval). Never fail open.
 
-        Tier 0 OBSERVATIONAL: read-only/none, no target state change, no secret
-          exposure, low/medium risk (recon, endpoint discovery, header/config
-          reads, reflected/stored-XSS marker detection).
-        Tier 1 SENSITIVE-READ: read-only but exposes live secrets/credentials/PII
-          (OOB SSRF returning cloud-metadata creds, dumping a real DB row).
+        Tier 0 OBSERVATIONAL (auto): no target state change, low/medium risk, not
+          high request-volume -- INCLUDING active-but-benign READ probes (they
+          send requests but change nothing: endpoint discovery, header reads,
+          reflected/stored-XSS marker detection, IDOR read, http_probe, param_fuzz).
+        Tier 1 SENSITIVE-READ / HIGH-VOLUME (not auto on real): read-only that
+          exposes live secrets/credentials/PII (OOB SSRF cloud-metadata, DB-row
+          dump), OR a high-request-volume action (port_scan, subdomain_enum,
+          loud scanners) -- these must never auto-run uncapped on a real target.
         Tier 2 DANGEROUS: RCE/code-exec, any write/modify of target state,
-          destructive payloads, brute-force, lateral movement, DoS-capable --
-          and ANYTHING unclassifiable."""
+          destructive payloads, brute-force, lateral movement -- and ANYTHING
+          unclassifiable."""
         # Fail-safe reads: a missing/None attribute takes the DANGEROUS value.
         risk = getattr(defn, "risk_level", None) or "high"
         net = getattr(defn, "network_effect", None) or "active"
         state = getattr(defn, "state_change", None) or "target_modify"
+        volume = getattr(defn, "request_volume", None) or "high"
 
         # Any change to target state is dangerous/irreversible -> Tier 2.
         if state == "target_modify":
@@ -181,33 +186,30 @@ class CommandExecutor:
         # Read-only but exposes live secrets/credentials/PII -> Tier 1.
         if state == "credential_access":
             return 1
-        # Positively benign: read-only/none, no state change, low/medium risk.
-        if net in ("none", "read_only") and state == "none" and risk in ("low", "medium"):
+        # High request-volume (E3): NEVER Tier 0. Floor at Tier 1 so loud/high-volume
+        # probes (port_scan, subdomain_enum, recon_scan, dir_brute, the deep scanners)
+        # never auto-run uncapped on a real target. (They are additionally bounded by
+        # the blast-radius / egress cap when they do run.)
+        if volume == "high":
+            return 1
+        # Positively benign (E3): no target state change + low/medium risk + not
+        # high-volume -> Tier 0, EVEN IF network_effect=="active"/requires_active_
+        # testing. An active-but-benign READ (state_change=="none") sends requests
+        # but modifies nothing (XSS marker detection, IDOR read, http_probe); it is
+        # distinguished from an active STATE-CHANGING action (state != "none" ->
+        # handled above) and from high-volume scanners (handled above).
+        if state == "none" and risk in ("low", "medium") and net in ("none", "read_only", "active"):
             return 0
         # Not positively classifiable as benign -> fail-safe Tier 2.
         return 2
 
     @staticmethod
-    def _blast_radius_limits(target_kind: str) -> Dict[str, int]:
+    def _blast_radius_limits(target_kind: str) -> Dict[str, Any]:
         """Per-action resource bounds, CONFIG-driven (env) with safe defaults.
         Real-target caps are TIGHTER than lab caps (stealth / don't get the
         researcher banned). Not hardcoded: every bound has an env override."""
-        def _int(name: str, default: int) -> int:
-            try:
-                return max(1, int(os.environ.get(name, str(default))))
-            except (TypeError, ValueError):
-                return default
-        if target_kind == "lab":
-            return {
-                "max_requests_per_action": _int("PENTEST_LAB_MAX_REQUESTS_PER_ACTION", 2000),
-                "global_request_cap": _int("PENTEST_LAB_GLOBAL_REQUEST_CAP", 10000),
-                "max_request_timeout": _int("PENTEST_LAB_MAX_REQUEST_TIMEOUT", 120),
-            }
-        return {
-            "max_requests_per_action": _int("PENTEST_REAL_MAX_REQUESTS_PER_ACTION", 100),
-            "global_request_cap": _int("PENTEST_REAL_GLOBAL_REQUEST_CAP", 500),
-            "max_request_timeout": _int("PENTEST_REAL_MAX_REQUEST_TIMEOUT", 30),
-        }
+        from core.egress_proxy import default_egress_limits
+        return default_egress_limits(target_kind)
 
     def _blast_radius_check(self, argv_list, target_kind: str):
         """Enforce per-action + global blast-radius bounds BEFORE executing.
@@ -838,7 +840,6 @@ class CommandExecutor:
         br_ok, br_reason, br_timeout_cap = self._blast_radius_check(argv_list, target_kind)
         if not br_ok:
             return _gate_result("rejected", br_reason, "blast_radius_exceeded")
-        self._global_request_count += len(argv_list)
 
         # STEALTH PACING: before active requests, sleep a jittered delay (scaled
         # by adaptive backoff). No-op under the default lab profile.
@@ -847,85 +848,103 @@ class CommandExecutor:
         stealth.pace(is_active)
 
         # GATE 10: Subprocess Execution (shell=False, timeout, text=True, errors='replace')
+        # Mediated egress boundary: start local allowlisting forward proxy so
+        # every outbound HTTP(S)/socket request is host-allowlisted, counted
+        # per-HTTP-request, rate-limited, redirect-validated, and timeout-capped.
+        from core.egress_proxy import EgressPolicy, EgressProxy
+        use_proxy = (scope is not None) and (os.environ.get("PENTEST_DISABLE_EGRESS_PROXY") != "1")
+        proxy = None
+        sub_env = os.environ.copy()
+        if use_proxy:
+            limits = self._blast_radius_limits(target_kind)
+            policy = EgressPolicy.from_scope(
+                scope,
+                target_kind=target_kind,
+                limits=limits,
+                initial_global_count=self._global_request_count,
+            )
+            proxy = EgressProxy(policy).start()
+            sub_env.update(proxy.env_vars())
+
         cmd_results = []
         overall_status = "success"
 
-        for argv in argv_list:
-            t0 = time.time()
-            try:
-                proc = subprocess.run(
-                    argv,
-                    shell=False,
-                    capture_output=True,
-                    text=True,
-                    errors="replace",
-                    # Blast-radius: cap the per-subprocess timeout so an in-script
-                    # runaway loop is killed at the bound instead of hammering the
-                    # target (tighter on real targets than on labs).
-                    timeout=min(defn.timeout_seconds, br_timeout_cap),
-                )
-                duration = time.time() - t0
-                cmd_results.append({
-                    "argv": argv,
-                    "stdout": proc.stdout,
-                    "stderr": proc.stderr,
-                    "returncode": proc.returncode,
-                    "duration_seconds": duration,
-                })
-                # BUG FIX (live WSL smoke test, 2026-11-13): `find`'s exit status is
-                # 0 only if EVERY directory it descended into was readable. As a
-                # non-root user -- which is exactly how suid_audit/find_writable/
-                # flag_search are meant to be run, since privesc-hunting implies you
-                # don't have root yet -- a `find /` sweep will almost always hit a
-                # handful of permission-denied directories (/root, /etc/ssl/private,
-                # systemd sandboxes, ...) and exit 1 purely from that noise, even
-                # though stdout still carries every real match it found. Treating
-                # that the same as a hard failure silently discarded suid_audit's
-                # genuine findings on this exact run: exec_status != "success" means
-                # base_agent.run_autonomous never records an Observation for it at
-                # all (see the `if exec_status == "success":` gate there), so two
-                # full retry-budget attempts produced zero usable evidence despite
-                # the command actually working. `find` exit code 1 specifically is
-                # "completed with some inaccessible paths," not "this command is
-                # broken" -- only treat 2+ (a real usage/argument error) as a failure
-                # for `find`. Every other command keeps the strict != 0 check.
-                is_find = bool(argv) and os.path.basename(argv[0]) == "find"
-                if proc.returncode != 0 and not (is_find and proc.returncode == 1):
-                    overall_status = "failed"
-            except subprocess.TimeoutExpired as te:
-                duration = time.time() - t0
-                # BUG FIX (live WSL smoke test, 2026-11-13): TimeoutExpired.stdout is
-                # raw bytes even when the original subprocess.run() call used
-                # text=True/errors="replace" -- that decoding only applies to the
-                # normal (non-timeout) return path. A long-running command that times
-                # out (e.g. `find /` sweeping a large mount) left raw bytes in
-                # cmd_results, which later crashed session_manager.save_current_state()
-                # with "TypeError: Object of type bytes is not JSON serializable" when
-                # it tried to persist execution_history. Decode defensively here,
-                # matching the same errors="replace" policy used everywhere else.
-                partial_stdout = te.stdout
-                if isinstance(partial_stdout, bytes):
-                    partial_stdout = partial_stdout.decode("utf-8", errors="replace")
-                cmd_results.append({
-                    "argv": argv,
-                    "stdout": partial_stdout or "",
-                    "stderr": f"Command timed out after {defn.timeout_seconds}s",
-                    "returncode": -1,
-                    "duration_seconds": duration,
-                })
-                overall_status = "timeout"
-                break
-            except Exception as run_err:
-                duration = time.time() - t0
-                cmd_results.append({
-                    "argv": argv,
-                    "stdout": "",
-                    "stderr": str(run_err),
-                    "returncode": -1,
-                    "duration_seconds": duration,
-                })
-                overall_status = "error"
-                break
+        try:
+            for argv in argv_list:
+                t0 = time.time()
+                try:
+                    proc = subprocess.run(
+                        argv,
+                        shell=False,
+                        env=sub_env,
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        # Blast-radius: proxy enforces br_timeout_cap per HTTP request;
+                        # subprocess timeout bounds the overall action.
+                        timeout=defn.timeout_seconds if proxy is not None else min(defn.timeout_seconds, br_timeout_cap),
+                    )
+                    duration = time.time() - t0
+                    cmd_results.append({
+                        "argv": argv,
+                        "stdout": proc.stdout,
+                        "stderr": proc.stderr,
+                        "returncode": proc.returncode,
+                        "duration_seconds": duration,
+                    })
+                    is_find = bool(argv) and os.path.basename(argv[0]) == "find"
+                    if proc.returncode != 0 and not (is_find and proc.returncode == 1):
+                        overall_status = "failed"
+                except subprocess.TimeoutExpired as te:
+                    duration = time.time() - t0
+                    partial_stdout = te.stdout
+                    if isinstance(partial_stdout, bytes):
+                        partial_stdout = partial_stdout.decode("utf-8", errors="replace")
+                    cmd_results.append({
+                        "argv": argv,
+                        "stdout": partial_stdout or "",
+                        "stderr": f"Command timed out after {defn.timeout_seconds}s",
+                        "returncode": -1,
+                        "duration_seconds": duration,
+                    })
+                    overall_status = "timeout"
+                    break
+                except Exception as run_err:
+                    duration = time.time() - t0
+                    cmd_results.append({
+                        "argv": argv,
+                        "stdout": "",
+                        "stderr": str(run_err),
+                        "returncode": -1,
+                        "duration_seconds": duration,
+                    })
+                    overall_status = "error"
+                    break
+        finally:
+            egress_stats = None
+            if proxy is not None:
+                egress_stats = proxy.stats()
+                proxy.stop()
+
+        if egress_stats is not None:
+            if egress_stats["action_request_count"] > 0:
+                self._global_request_count = egress_stats["global_request_count"]
+            else:
+                self._global_request_count += len(argv_list)
+
+            if egress_stats.get("aborted_reason"):
+                return {
+                    "status": "rejected",
+                    "action_id": action_id,
+                    "action_identity": action_identity,
+                    "results": cmd_results,
+                    "approval_record": approval_record,
+                    "rejection_reason": egress_stats["aborted_reason"],
+                    "rejection_category": egress_stats.get("aborted_category") or "blast_radius_exceeded",
+                    "egress_stats": egress_stats,
+                }
+        else:
+            self._global_request_count += len(argv_list)
 
         # STEALTH ADAPTIVE BACKOFF: scan this action's output for rate-limit/WAF
         # signatures and adjust the pacing multiplier for subsequent requests.
@@ -933,7 +952,7 @@ class CommandExecutor:
             " ".join(((r.get("stdout") or "") + " " + (r.get("stderr") or "")) for r in cmd_results)
         )
 
-        return {
+        out = {
             "status": overall_status,
             "action_id": action_id,
             "action_identity": action_identity,
@@ -942,3 +961,6 @@ class CommandExecutor:
             "rejection_reason": None,
             "rejection_category": None,
         }
+        if egress_stats is not None:
+            out["egress_stats"] = egress_stats
+        return out

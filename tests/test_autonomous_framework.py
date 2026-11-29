@@ -172,7 +172,9 @@ def test_high_risk_requires_confirmation(monkeypatch):
 # ---------------------------------------------------------------------------
 def test_lab_auto_approve_bypasses_the_non_interactive_deadlock(monkeypatch):
     monkeypatch.setenv("PENTEST_LAB_AUTO_APPROVE", "1")
-    scope = Scope(target="local", active_testing_allowed=True, state_changes_allowed=True)
+    # E1: the env flag is honored only on a TRUSTED lab engagement.
+    scope = Scope(target="local", active_testing_allowed=True, state_changes_allowed=True,
+                  engagement_kind="lab")
     executor = CommandExecutor(read_only=False)
     registry = ActionRegistry(agent_name="test")
 

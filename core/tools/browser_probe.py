@@ -44,6 +44,7 @@ SAFETY / STEALTH
 
 import argparse
 import json
+import os
 import re
 import sys
 from urllib.parse import urlsplit, urljoin, parse_qsl
@@ -183,12 +184,19 @@ def run(url, timeout_ms, max_pages=_CRAWL_MAX_PAGES):
             # WSL/container-hardened launch: --no-sandbox + chromium_sandbox=False
             # (no user namespaces), --disable-dev-shm-usage (small /dev/shm),
             # --disable-gpu/--disable-software-rasterizer (no GPU in headless WSL).
-            browser = pw.chromium.launch(
+            _launch_kwargs = dict(
                 headless=True,
                 chromium_sandbox=False,
                 args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage",
                       "--disable-gpu", "--disable-software-rasterizer"],
             )
+            # E2 egress wiring: Chromium does NOT honor HTTP_PROXY env vars the way
+            # requests/urllib do, so route it through the mediated egress proxy
+            # explicitly when command_executor started one (PENTEST_EGRESS_PROXY).
+            _egress = os.environ.get("PENTEST_EGRESS_PROXY", "").strip()
+            if _egress:
+                _launch_kwargs["proxy"] = {"server": _egress}
+            browser = pw.chromium.launch(**_launch_kwargs)
             ctx = browser.new_context(ignore_https_errors=True)
             page = ctx.new_page()
             page.on("request", lambda req: network.append(req.url) if len(network) < _HARVEST_CAP else None)

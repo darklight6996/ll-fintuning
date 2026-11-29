@@ -27,20 +27,23 @@ class _NoParams(BaseModel):
 
 
 def _action(action_id="probe", *, risk_level="low", network_effect="read_only",
-            state_change="none", requires_active_testing=False):
+            state_change="none", requires_active_testing=False, request_volume="low"):
     return ActionDefinition(
         action_id=action_id, phase="recon", description="x",
         risk_level=risk_level, network_effect=network_effect, state_change=state_change,
-        requires_active_testing=requires_active_testing,
+        requires_active_testing=requires_active_testing, request_volume=request_volume,
         params_model=_NoParams, allowed_target_kinds=["domain", "url", "local"],
         command_builder="noop",
     )
 
 
-def _run(defn, *, target="h.example", in_scope=None):
+def _run(defn, *, target="h.example", in_scope=None, engagement_kind=None):
+    # E1: a run is a LAB only when the TRUSTED scope signal says so -- never from
+    # an env var. Tests establish lab by passing engagement_kind="lab" here.
     scope = Scope(
         target=target, in_scope=in_scope if in_scope is not None else [target],
         active_testing_allowed=True, active_network_allowed=True, state_changes_allowed=True,
+        engagement_kind=engagement_kind,
     )
     executor = CommandExecutor(read_only=False)
     registry = ActionRegistry(agent_name="test")
@@ -88,8 +91,8 @@ def test_tier0_auto_proceeds_no_approver_on_real(monkeypatch):
 
 def test_tier0_auto_proceeds_no_approver_on_lab(monkeypatch):
     _clear_target_env(monkeypatch)
-    monkeypatch.setenv("PENTEST_TARGET_KIND", "lab")
-    result = _run(_action(risk_level="low", network_effect="read_only", state_change="none"))
+    result = _run(_action(risk_level="low", network_effect="read_only", state_change="none"),
+                  engagement_kind="lab")
     assert result["status"] == "success"
     assert result["approval_record"]["approved_by"] == "tier0_observational_auto"
 
@@ -110,8 +113,9 @@ def test_tier2_real_no_approver_halts_pending_never_executes(monkeypatch):
 
 def test_tier2_lab_requires_approval_by_default(monkeypatch):
     _clear_target_env(monkeypatch)
-    monkeypatch.setenv("PENTEST_TARGET_KIND", "lab")        # lab, but NO dangerous opt-in
-    result = _run(_action("rce", risk_level="high", network_effect="active", state_change="target_modify"))
+    # Trusted lab signal, but NO dangerous opt-in flag.
+    result = _run(_action("rce", risk_level="high", network_effect="active", state_change="target_modify"),
+                  engagement_kind="lab")
     assert result["status"] == "pending_approval"
     assert result["results"] == []
     assert result["target_kind"] == "lab"
@@ -119,18 +123,20 @@ def test_tier2_lab_requires_approval_by_default(monkeypatch):
 
 def test_tier2_lab_auto_only_with_dangerous_optin(monkeypatch):
     _clear_target_env(monkeypatch)
-    monkeypatch.setenv("PENTEST_LAB_AUTO_APPROVE_DANGEROUS", "1")   # explicit lab dangerous opt-in
-    result = _run(_action("rce", risk_level="high", network_effect="active", state_change="target_modify"))
+    monkeypatch.setenv("PENTEST_LAB_AUTO_APPROVE_DANGEROUS", "1")   # dangerous opt-in, honored on a trusted lab
+    result = _run(_action("rce", risk_level="high", network_effect="active", state_change="target_modify"),
+                  engagement_kind="lab")
     assert result["status"] == "success"
     assert result["approval_record"]["approved_by"] == "lab_dangerous_auto"
 
 
 def test_tier2_lab_legacy_flag_still_auto_approves(monkeypatch):
     """Backward compat: the legacy PENTEST_LAB_AUTO_APPROVE=1 still auto-approves
-    Tier 2 on a lab (preserves existing lab automation)."""
+    Tier 2 on a TRUSTED lab (preserves existing lab automation)."""
     _clear_target_env(monkeypatch)
     monkeypatch.setenv("PENTEST_LAB_AUTO_APPROVE", "1")
-    result = _run(_action("self_script", risk_level="high", network_effect="active", state_change="none"))
+    result = _run(_action("self_script", risk_level="high", network_effect="active", state_change="none"),
+                  engagement_kind="lab")
     assert result["status"] == "success"
     assert result["approval_record"]["approved_by"] == "lab_auto_approve"
 
@@ -139,9 +145,8 @@ def test_tier2_lab_legacy_flag_still_auto_approves(monkeypatch):
 
 def test_tier1_auto_on_lab(monkeypatch):
     _clear_target_env(monkeypatch)
-    monkeypatch.setenv("PENTEST_TARGET_KIND", "lab")
     result = _run(_action("meta_read", risk_level="medium", network_effect="read_only",
-                          state_change="credential_access"))
+                          state_change="credential_access"), engagement_kind="lab")
     assert result["status"] == "success"
     assert result["approval_record"]["approved_by"] == "tier1_lab_auto"
 
@@ -236,6 +241,106 @@ def test_specialist_reachable_with_none_or_novel_class():
     assert action_is_unlocked(specialist, {"some-novel-uncatalogued-thing"}, True) is True
     # An open hypothesis with vuln_class=None (any_suspicion True, empty classes) unlocks it.
     assert action_is_unlocked(specialist, set(), True) is True
+
+
+# --- E1: target-kind comes from TRUSTED engagement context, NOT env vars ----
+
+def test_env_vars_alone_never_establish_lab(monkeypatch):
+    """PENTEST_TARGET_KIND=lab (and the lab auto-approve flags) in the environment,
+    with NO trusted scope signal, must NOT make the engagement a lab."""
+    _clear_target_env(monkeypatch)
+    monkeypatch.setenv("PENTEST_TARGET_KIND", "lab")
+    monkeypatch.setenv("PENTEST_LAB_AUTO_APPROVE", "1")
+    monkeypatch.setenv("PENTEST_LAB_AUTO_APPROVE_DANGEROUS", "1")
+    # Scope with NO engagement_kind -> real.
+    assert CommandExecutor._target_kind(Scope(target="h.example")) == "real"
+    assert CommandExecutor._target_kind(None) == "real"
+
+
+def test_real_engagement_with_lab_env_flag_is_real_and_not_auto_approved(monkeypatch):
+    """Real engagement + PENTEST_LAB_AUTO_APPROVE=1 in env -> kind 'real' AND a
+    Tier 2 action is NOT auto-approved (the env flag is ignored on a non-lab)."""
+    _clear_target_env(monkeypatch)
+    monkeypatch.setenv("PENTEST_LAB_AUTO_APPROVE", "1")
+    monkeypatch.setenv("PENTEST_LAB_AUTO_APPROVE_DANGEROUS", "1")
+    result = _run(_action("rce", risk_level="high", network_effect="active", state_change="target_modify"),
+                  engagement_kind="real")
+    assert result["target_kind"] == "real"
+    assert result["status"] == "pending_approval"      # NOT auto-approved by the env flag
+    assert result["results"] == []
+    assert result["approval_record"]["approved_by"] is None
+
+
+def test_trusted_lab_signal_establishes_lab():
+    """Only the trusted scope signal (what run_portswigger_lab.py sets) -> 'lab'."""
+    assert CommandExecutor._target_kind(Scope(target="h.example", engagement_kind="lab")) == "lab"
+    assert CommandExecutor._target_kind(Scope(target="h.example", engagement_kind="real")) == "real"
+
+
+def test_main_py_real_path_refuses_lab_flags(monkeypatch):
+    """main.py's --target path must refuse the lab-only auto-approve flags
+    (mirrors run_target.py)."""
+    import main as main_mod
+    _clear_target_env(monkeypatch)
+    monkeypatch.setenv("PENTEST_LAB_AUTO_APPROVE", "1")
+    monkeypatch.setattr(sys, "argv", ["main.py", "--target", "http://example.com/", "--autohunt"])
+    with pytest.raises(SystemExit) as exc:
+        main_mod.main()
+    assert exc.value.code == 2
+
+
+# --- E3: classifier tiers on the REAL registered bug-bounty catalogue -------
+
+def _registry_tier_map():
+    from agents.bug_bounty.actions import build_bug_bounty_registry
+    reg = build_bug_bounty_registry()
+    return {defn.action_id: CommandExecutor._classify_risk_tier(defn)
+            for defn in reg.list_actions()}
+
+
+def test_real_catalogue_tiers():
+    tiers = _registry_tier_map()
+    # High request-volume breadth scanners must NOT be Tier-0-auto.
+    for aid in ("port_scan", "subdomain_enum"):
+        if aid in tiers:
+            assert tiers[aid] != 0, f"{aid} must not be Tier-0-auto (request_volume=high)"
+    # Benign active read-only probes MUST be Tier 0.
+    for aid in ("xss_probe", "idor_probe"):
+        assert tiers.get(aid) == 0, f"{aid} should be Tier 0 (active but benign read)"
+    # Read-only coverage is Tier 0.
+    for aid in ("endpoint_discovery", "header_analysis"):
+        assert tiers.get(aid) == 0, f"{aid} should be Tier 0"
+    # Model-authored code execution stays Tier 2 (never loosened).
+    if "self_script" in tiers:
+        assert tiers["self_script"] == 2
+    # Every action classifies to a valid tier.
+    assert all(t in (0, 1, 2) for t in tiers.values())
+
+
+def test_high_volume_never_tier0():
+    """request_volume=='high' is never Tier 0, regardless of other benign metadata."""
+    hv = _action(risk_level="low", network_effect="read_only", state_change="none",
+                 request_volume="high")
+    assert CommandExecutor._classify_risk_tier(hv) != 0
+
+
+def test_active_benign_read_is_tier0():
+    """Active + state_change='none' + low/medium risk + not high-volume -> Tier 0."""
+    probe = _action(risk_level="medium", network_effect="active", state_change="none",
+                    requires_active_testing=True)
+    assert CommandExecutor._classify_risk_tier(probe) == 0
+
+
+# --- E2: browser probes wire the egress proxy into Playwright launch --------
+
+def test_browser_runners_pass_egress_proxy_to_playwright():
+    """Chromium ignores HTTP_PROXY env vars, so the browser runners must read
+    PENTEST_EGRESS_PROXY and pass proxy={'server': ...} to launch()."""
+    import pathlib
+    for f in ("core/tools/browser_probe.py", "core/tools/browser_exec_runner.py"):
+        src = pathlib.Path(f).read_text(encoding="utf-8")
+        assert "PENTEST_EGRESS_PROXY" in src, f"{f} does not read the egress proxy"
+        assert '"server"' in src and "proxy" in src, f"{f} does not pass a proxy to launch()"
 
 
 if __name__ == "__main__":

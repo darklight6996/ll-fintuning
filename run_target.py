@@ -120,6 +120,10 @@ def main():
         single_host_only=True,
         stealth=not args.no_stealth,
         allow_scanners=args.allow_scanners,
+        # TRUSTED real-engagement signal (E1): positively establishes this run as
+        # a REAL target so the risk-tier gate requires human approval for Tier 1/2
+        # and the lab auto-approve flags are ignored (they are also refused above).
+        engagement_kind="real",
     )
 
     print("=" * 74)

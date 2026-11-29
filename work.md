@@ -2911,3 +2911,66 @@ history and training trajectories). Implementation log entry appended below afte
   point. The --sweep surface_map is a natural future home for a richer known-facts side.
 - status: done, NOT committed.
 - next: operator review; workstream D-2 (OOB confirmation server) on its own prompt.
+
+### [2026-11-29 10:30 +05:00] claude-opus — workstream E: E1 (target-kind) + E3 (classifier) ACTUALLY fixed (were only commented); E2 egress verified + browser gap wired; 605 passed/8 skipped
+- HONEST STATUS CORRECTION: verification found E2 (egress proxy) genuinely implemented by a prior
+  session, but E1 and E3 were NOT done despite the code comments claiming a tier policy. What was
+  actually on disk:
+    * E1 `_target_kind` returned "lab" if PENTEST_TARGET_KIND=lab OR PENTEST_LAB_AUTO_APPROVE=1 OR
+      ..._DANGEROUS=1 -- i.e. an ENV FLAG alone established a lab. That is the defect (an env var in a
+      real run could flip tiering to lab and unlock dangerous auto-approve).
+    * E3 `_classify_risk_tier` did NOT read request_volume at all, and forced every active probe
+      (network_effect="active") to Tier 2 -- so benign active reads (xss_probe marker, idor_probe read)
+      were over-gated, while high-volume read_only scanners (port_scan/subdomain_enum, request_volume=
+      "high") could classify Tier 0 and auto-run uncapped.
+  Both are now actually fixed (code, not comments), committed together with E2.
+
+- E1 — TRUSTED ENGAGEMENT CONTEXT (ll-finetuning/rag/core/scope.py + command_executor.py + harnesses):
+  * Scope gained a trusted `engagement_kind` field (+ to_dict/from_dict). "lab" is set EXCLUSIVELY by
+    run_portswigger_lab.py; "real" by run_target.py and main.py (--target/--autohunt).
+  * `_target_kind(scope)` now reads ONLY scope.engagement_kind=="lab" -> "lab". No env var by itself
+    ever produces "lab". FAIL-SAFE: absent/ambiguous/real -> "real". The lab auto-approve env flags
+    (PENTEST_LAB_AUTO_APPROVE[_DANGEROUS]) are honored by the gate's Tier-2 branch ONLY once the
+    engagement is already a trusted lab -- on a real engagement they are ignored.
+  * run_portswigger_lab.py: Scope(engagement_kind="lab") (dropped the old os.environ[PENTEST_TARGET_KIND]
+    ="lab", which no longer establishes anything). run_target.py: Scope(engagement_kind="real") (already
+    refused the flags). main.py: both fast-path scopes set engagement_kind="real" and main() refuses
+    PENTEST_LAB_AUTO_APPROVE[_DANGEROUS] right after arg-parse (mirrors run_target.py).
+
+- E3 — CLASSIFIER USES request_volume + DISTINGUISHES ACTIVE-BENIGN-READ (command_executor.py):
+  * Reads request_volume (fail-safe "high"). request_volume=="high" is NEVER Tier 0 -- floored to Tier 1
+    (not auto on real; still blast-radius/egress capped when it runs). So port_scan / subdomain_enum /
+    recon_scan / dir_brute / the deep scanners no longer auto-run uncapped.
+  * Benign active READ probes -- state_change=="none" AND low/medium risk AND not high-volume -- are
+    Tier 0 EVEN when network_effect=="active"/requires_active_testing (xss_probe marker, idor_probe read,
+    http_probe, param_fuzz). Distinguished from active STATE-CHANGING (state!="none" -> Tier 2) and from
+    high-volume scanners. Unclassifiable -> fail-safe Tier 2 (unchanged).
+  * Verified against the REAL registered catalogue (test enumerates build_bug_bounty_registry()):
+    port_scan/subdomain_enum != Tier 0; xss_probe/idor_probe == Tier 0; self_script (risk high) == Tier 2.
+
+- E2 — WIRING GAPS FINISHED (not rebuilt):
+  * Verified routing: requests (ssrf_probe, race_probe) and urllib (http_probe) honor HTTP(S)_PROXY by
+    default -> routed; self_script (script_runner) and raw_http read PENTEST_EGRESS_PROXY_* explicitly
+    and block proxy-bypass -> routed. (All inherit sub_env=proxy.env_vars() from execute_action.)
+  * GAP FOUND + FIXED: browser_probe.py and browser_exec_runner.py launched Chromium with NO proxy, and
+    Chromium ignores HTTP_PROXY env vars -- so browser traffic bypassed the egress boundary. Both now
+    read PENTEST_EGRESS_PROXY and pass proxy={"server": url} to pw.chromium.launch(). (import os added.)
+  * DOCUMENTED weaker guarantee (egress_proxy.env_vars docstring): HTTPS via forward proxy is a CONNECT
+    tunnel (host allowlisted, counted as one CONNECT, not per inner request); curl/wget/nuclei honor
+    HTTP(S)_PROXY; sqlmap does NOT (needs its own --proxy) -- not forced by env, bounded only by
+    scope-gate/stealth/timeout. Stated, not silently assumed routed.
+
+- TESTS: tests/test_risk_tier_gate.py updated (lab now established via Scope.engagement_kind, not env)
+  + NEW E1 tests (env alone never -> lab; real+PENTEST_LAB_AUTO_APPROVE in env -> kind real AND Tier 2
+  NOT auto-approved; only the trusted signal -> lab; main.py real path refuses the lab flags) + NEW E3
+  tests (real-catalogue tier map; request_volume=high never Tier 0; active-benign-read == Tier 0) + NEW
+  E2 test (both browser runners pass the egress proxy to launch()). tests/test_egress_boundary.py
+  updated to establish lab via engagement_kind (env no longer does). tests/test_autonomous_framework.py
+  test 4b updated (lab via engagement_kind).
+- FULL SUITE (on the machine, not the bridge): `python -m pytest` = 605 passed, 8 skipped, 14 warnings.
+  Zero regressions.
+- known limitations: E3 request_volume floor and the active-benign-read rule are metadata-driven; a
+  mis-declared ActionDefinition (e.g. a stateful action marked state_change="none") would be mis-tiered
+  -- the fail-safe only catches MISSING/unparseable metadata, not WRONG metadata. sqlmap egress routing
+  is a documented weaker guarantee (above).
+- status: done; committing E1+E2+E3 together.

@@ -226,6 +226,17 @@ def main():
                          help="Authorize state-changing / credential-access actions")
     args = parser.parse_args()
 
+    # E1: main.py drives REAL engagements. Mirror run_target.py's refusal of the
+    # lab-only auto-approve flags BEFORE any work, so a real-target run can never
+    # be blanket-auto-approved by an env flag. (The scopes built below also
+    # positively set engagement_kind="real".)
+    if args.target or args.autohunt:
+        for _flag in ("PENTEST_LAB_AUTO_APPROVE", "PENTEST_LAB_AUTO_APPROVE_DANGEROUS"):
+            if os.environ.get(_flag) == "1":
+                print(f"[REFUSING] {_flag}=1 is set. That lab-only auto-approve switch must never "
+                      f"apply to a real-target run. Unset it and re-run:  unset {_flag}")
+                sys.exit(2)
+
     print(BANNER)
 
     # 1. OS Detection (Layer 1 Responsibility)
@@ -305,6 +316,7 @@ def main():
             active_network_allowed=args.authorize_network,
             state_changes_allowed=args.authorize_state_change,
             recon_only_authorized=not (args.authorize_active or args.authorize_network or args.authorize_state_change),
+            engagement_kind="real",
         )
     elif args.autohunt:
         # --autohunt without --target: prompt minimally (no full scope wizard)
@@ -316,6 +328,7 @@ def main():
             active_network_allowed=args.authorize_network,
             state_changes_allowed=args.authorize_state_change,
             recon_only_authorized=not (args.authorize_active or args.authorize_network or args.authorize_state_change),
+            engagement_kind="real",
         )
     else:
         scope = gather_scope(os_info)

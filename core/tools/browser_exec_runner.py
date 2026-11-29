@@ -26,6 +26,7 @@ SAFETY (detection-only):
 import argparse
 import base64
 import json
+import os
 import re
 import sys
 
@@ -59,11 +60,17 @@ def run(url, marker, detector, click_selector, timeout_ms):
 
     try:
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(
+            _launch_kwargs = dict(
                 headless=True, chromium_sandbox=False,
                 args=["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage",
                       "--disable-gpu", "--disable-software-rasterizer"],
             )
+            # E2 egress wiring: route Chromium through the mediated egress proxy
+            # (it ignores HTTP_PROXY env vars) when command_executor started one.
+            _egress = os.environ.get("PENTEST_EGRESS_PROXY", "").strip()
+            if _egress:
+                _launch_kwargs["proxy"] = {"server": _egress}
+            browser = pw.chromium.launch(**_launch_kwargs)
             ctx = browser.new_context(ignore_https_errors=True)
             page = ctx.new_page()
 

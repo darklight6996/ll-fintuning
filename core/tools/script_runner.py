@@ -55,6 +55,8 @@ _DENY = [
     (r"\bimport\s+pty\b", "spawns a terminal (pty)"),
     (r"\bimport\s+ctypes\b", "raw memory/FFI (ctypes)"),
     (r"\bimport\s+cffi\b", "raw FFI (cffi)"),
+    (r"\bimport\s+_socket\b|\bfrom\s+_socket\b", "raw C socket (_socket)"),
+    (r"\bimport\s+importlib\b|\bfrom\s+importlib\b", "dynamic module reload (importlib)"),
     (r"\bos\.system\b", "shell exec (os.system)"),
     (r"\bos\.popen\b", "shell exec (os.popen)"),
     (r"\bos\.exec[lv]\w*\b", "process replace (os.exec*)"),
@@ -111,6 +113,53 @@ def _limits():
         pass
 
 
+def _egress_preamble(proxy_host: str, proxy_port: int) -> str:
+    """Trusted Python preamble prepended to model-authored scripts when mediated
+    egress is active. Forces ALL socket connections (socket.connect, connect_ex,
+    create_connection) to go ONLY to (proxy_host, proxy_port), blocking any
+    direct socket or proxy-bypass attempt (e.g. requests(..., proxies={}) or
+    urllib ProxyHandler({}))."""
+    return f"""
+def _install_egress_guard():
+    import socket as _sock
+    _ph = {proxy_host!r}
+    _pp = {int(proxy_port)}
+    _allowed_hosts = {{_ph, "127.0.0.1", "localhost", "::1"}}
+    _orig_connect = _sock.socket.connect
+    _orig_connect_ex = _sock.socket.connect_ex
+    _orig_create_conn = _sock.create_connection
+
+    def _check_addr(addr):
+        if isinstance(addr, tuple) and len(addr) >= 2:
+            h, p = addr[0], addr[1]
+            if str(h).lower() in _allowed_hosts and int(p) == _pp:
+                return
+        raise PermissionError(
+            f"Direct outbound connection to {{addr!r}} blocked by egress boundary; "
+            f"must route through mediated proxy {{_ph}}:{{_pp}}"
+        )
+
+    def _guarded_connect(self, address):
+        _check_addr(address)
+        return _orig_connect(self, address)
+
+    def _guarded_connect_ex(self, address):
+        _check_addr(address)
+        return _orig_connect_ex(self, address)
+
+    def _guarded_create_connection(address, *args, **kwargs):
+        _check_addr(address)
+        return _orig_create_conn(address, *args, **kwargs)
+
+    _sock.socket.connect = _guarded_connect
+    _sock.socket.connect_ex = _guarded_connect_ex
+    _sock.create_connection = _guarded_create_connection
+
+_install_egress_guard()
+del _install_egress_guard
+"""
+
+
 def run(code: str, target: str, timeout: int):
     ok, reason = screen(code)
     if not ok:
@@ -119,11 +168,17 @@ def run(code: str, target: str, timeout: int):
                           f"Rewrite the probe without that operation."})
         return
 
+    proxy_host = os.environ.get("PENTEST_EGRESS_PROXY_HOST", "").strip()
+    proxy_port_s = os.environ.get("PENTEST_EGRESS_PROXY_PORT", "").strip()
+    preamble = ""
+    if proxy_host and proxy_port_s.isdigit():
+        preamble = _egress_preamble(proxy_host, int(proxy_port_s))
+
     tmpdir = tempfile.mkdtemp(prefix="llhunt_")
     script_path = os.path.join(tmpdir, "probe.py")
     # Write the script ourselves (the child can't -- RLIMIT_FSIZE=0).
     with open(script_path, "w", encoding="utf-8") as f:
-        f.write(code)
+        f.write(preamble + code)
 
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -131,6 +186,14 @@ def run(code: str, target: str, timeout: int):
         "PYTHONDONTWRITEBYTECODE": "1",
         "HOME": tmpdir,
     }
+    for _ekey in (
+        "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
+        "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+        "PENTEST_EGRESS_PROXY", "PENTEST_EGRESS_PROXY_HOST",
+        "PENTEST_EGRESS_PROXY_PORT", "PENTEST_EGRESS_TIMEOUT",
+    ):
+        if _ekey in os.environ:
+            env[_ekey] = os.environ[_ekey]
     if os.name == "nt":
         # Windows' resolver (ws2_32.dll) needs SystemRoot to find its DNS/hosts
         # config; without it getaddrinfo() fails for every hostname. This adds
@@ -198,7 +261,12 @@ def main(argv=None):
     except Exception as e:
         _emit({"confirmed": False, "vuln_class": "self_script", "summary": f"Could not decode script: {e}"})
         return
-    run(code, args.target, max(1, min(args.timeout, 60)))
+    timeout = args.timeout
+    egress_to = os.environ.get("PENTEST_EGRESS_TIMEOUT", "").strip()
+    if egress_to.isdigit() and int(egress_to) > 0:
+        # Mediated egress timeout governs (must not be undercut by --timeout 20)
+        timeout = max(timeout, int(egress_to))
+    run(code, args.target, max(1, min(timeout, 300)))
 
 
 if __name__ == "__main__":

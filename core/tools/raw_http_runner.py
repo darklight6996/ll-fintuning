@@ -48,12 +48,30 @@ def _parse_target(target):
 
 
 def _send_once(host, port, tls, raw_bytes, timeout):
-    """Open ONE socket to the authorized host:port, send exact bytes, read the
-    (bounded) reply. Returns (elapsed_s, data_bytes, timed_out, error_str)."""
+    """Open ONE socket to the authorized host:port (via mediated egress proxy if
+    configured), send exact bytes, read the (bounded) reply. Returns
+    (elapsed_s, data_bytes, timed_out, error_str)."""
+    import os
     start = time.monotonic()
     sock = None
     try:
-        sock = socket.create_connection((host, port), timeout=timeout)
+        proxy_host = os.environ.get("PENTEST_EGRESS_PROXY_HOST", "").strip()
+        proxy_port_s = os.environ.get("PENTEST_EGRESS_PROXY_PORT", "").strip()
+        if proxy_host and proxy_port_s.isdigit():
+            sock = socket.create_connection((proxy_host, int(proxy_port_s)), timeout=timeout)
+            connect_req = f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode("ascii")
+            sock.sendall(connect_req)
+            resp_buf = b""
+            while b"\r\n\r\n" not in resp_buf and len(resp_buf) < 4096:
+                chunk = sock.recv(1024)
+                if not chunk:
+                    break
+                resp_buf += chunk
+            first_line = resp_buf.split(b"\r\n", 1)[0].decode("latin-1", "replace")
+            if " 200 " not in first_line and not first_line.startswith("HTTP/1.1 200") and not first_line.startswith("HTTP/1.0 200"):
+                raise PermissionError(f"Egress proxy rejected CONNECT {host}:{port}: {first_line}")
+        else:
+            sock = socket.create_connection((host, port), timeout=timeout)
         if tls:
             ctx = ssl.create_default_context()
             ctx.check_hostname = False

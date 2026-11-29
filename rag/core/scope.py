@@ -50,6 +50,14 @@ class Scope:
     # (coverage, http_probe, targeted probes, self_script). Default True =
     # every action available, so labs/existing scopes are unchanged.
     allow_scanners: bool = True
+    # TRUSTED ENGAGEMENT-KIND SIGNAL (workstream E / E1). The ONLY thing that
+    # establishes a run as a scope-locked lab for the risk-tier gate. Set to
+    # "lab" EXCLUSIVELY by the lab harness (run_portswigger_lab.py) and to "real"
+    # by the real-target harnesses (run_target.py / main.py --autohunt). An
+    # environment variable must NEVER by itself make an engagement a lab --
+    # CommandExecutor._target_kind() reads ONLY this field. Default None =>
+    # treated as "real" (fail-safe: anything not positively a trusted lab is real).
+    engagement_kind: Optional[str] = None
 
     def is_asset_in_scope(self, asset: str) -> Tuple[bool, str]:
         """
@@ -223,6 +231,7 @@ class Scope:
             "state_changes_allowed": self.state_changes_allowed,
             "single_host_only": self.single_host_only,
             "stealth": self.stealth,
+            "engagement_kind": self.engagement_kind,
         }
 
     @classmethod
@@ -241,5 +250,6 @@ class Scope:
             state_changes_allowed=bool(data.get("state_changes_allowed", False)),
             single_host_only=bool(data.get("single_host_only", False)),
             stealth=bool(data.get("stealth", False)),
+            engagement_kind=data.get("engagement_kind"),
         )
 

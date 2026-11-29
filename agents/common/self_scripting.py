@@ -109,7 +109,10 @@ SELF_SCRIPT = ActionDefinition(
 
 def build_self_script(params: SelfScriptParams) -> List[List[str]]:
     b64 = base64.b64encode((params.code or "").encode("utf-8")).decode("ascii")
-    return [[sys.executable, SCRIPT_RUNNER, "--target", params.target, "--code-b64", b64, "--timeout", "20"]]
+    timeout_s = os.environ.get("PENTEST_EGRESS_TIMEOUT", "").strip()
+    if not (timeout_s.isdigit() and int(timeout_s) > 0):
+        timeout_s = str(SELF_SCRIPT.timeout_seconds)
+    return [[sys.executable, SCRIPT_RUNNER, "--target", params.target, "--code-b64", b64, "--timeout", timeout_s]]
 
 
 def extract_self_script_facts(stdout: str, stderr: str) -> dict:
