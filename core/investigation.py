@@ -488,13 +488,29 @@ class EvidenceStore(BaseModel):
 
     @staticmethod
     def _claim_key(hyp, title: str):
-        """Identity of the CLAIM a finding makes, for dedup. A non-empty vuln_class
-        is the claim key; otherwise fall back to the normalized title so two
-        DISTINCT untyped findings are not collapsed, while a re-record of the same
-        one is."""
+        """Identity of the ACTUAL claim a finding makes, for dedup (workstream F /
+        F2): vuln_class PLUS the specific endpoint path(s) and parameter(s) the
+        claim is about -- NOT vuln_class alone. Two findings are the same claim
+        only when class + endpoint + param all match; two DISTINCT IDORs/SSRFs
+        that merely share a broad endpoint-discovery observation and class are NOT
+        merged. Extracted from the CLAIM statement (hypothesis description/premise
+        + title), never from a shared evidence dump."""
+        import re as _re
         vc = (getattr(hyp, "vuln_class", None) or "").strip().lower() if hyp is not None else ""
+        desc = (getattr(hyp, "description", "") or "") if hyp is not None else ""
+        prem = (getattr(hyp, "premise", "") or "") if hyp is not None else ""
+        claim_text = " ".join([desc, prem, title or ""])
+        low = claim_text.lower()
+        paths = frozenset(_re.findall(r"/[a-z0-9][a-z0-9._\-/]*", low))
+        params = frozenset(m.lower() for m in _re.findall(r"([a-zA-Z][\w\-]*)\s*=", claim_text))
+        if vc and (paths or params):
+            return ("claim", vc, paths, params)
         if vc:
-            return ("class", vc)
+            # Class known but no extractable endpoint/param detail: be conservative
+            # (do NOT merge on class alone -- that was the over-merge defect). Fall
+            # back to class + normalized title, so a re-record of the SAME finding
+            # merges while two differently-worded class-mates do not.
+            return ("class", vc, " ".join(low.split()))
         return ("title", " ".join((title or "").lower().split()))
 
     def record_finding(
@@ -540,8 +556,10 @@ class EvidenceStore(BaseModel):
             if self._claim_key(existing_hyp, existing.title) != new_key:
                 continue  # distinct claim on shared evidence -> both findings stand
             # Same claim + overlapping evidence -> MERGE into the existing Finding
-            # instead of creating a second. Union the evidence/validation ids and
-            # keep the STRONGER strength (a later 'proven' upgrades a prior 'lead').
+            # instead of creating a second. Union the evidence/validation ids, keep
+            # the STRONGER strength (a later 'proven' upgrades a prior 'lead'), and
+            # COMBINE title/description/evidence rather than silently dropping the
+            # second finding's detail (F2).
             existing.observation_ids = list(dict.fromkeys(
                 list(existing.observation_ids) + list(hyp.observation_ids)))
             existing.validation_ids = list(dict.fromkeys(
@@ -549,6 +567,15 @@ class EvidenceStore(BaseModel):
             if self._strength_rank(strength) > self._strength_rank(existing.strength):
                 existing.strength = strength if strength in ("proven", "lead", "milestone") else existing.strength
                 existing.severity = severity
+            if title and title not in existing.title:
+                existing.title = f"{existing.title} | {title}"[:300]
+            if description and description not in existing.description:
+                existing.description = f"{existing.description}\n[merged] {description}"[:4000]
+            if evidence_summary and evidence_summary not in existing.evidence_summary:
+                existing.evidence_summary = f"{existing.evidence_summary}\n[merged] {evidence_summary}"[:2000]
+            for step in (reproducible_steps or []):
+                if step not in existing.reproducible_steps:
+                    existing.reproducible_steps.append(step)
             return existing, "Duplicate finding merged into existing (same claim + overlapping evidence)."
 
         finding = Finding(

@@ -362,26 +362,43 @@ class BaseAgent:
     # NOT contradiction -- a genuine finding whose premise is not contradicted
     # must still reach "proven". Fewer false positives, WITHOUT new false negatives.
     #
-    # Focused detector for the demonstrated failure mode: a premise that frames
-    # specific values/ids as HIDDEN / beyond-range / private / admin-only, when
-    # those exact values are present in the store as PUBLICLY discovered endpoint
-    # values (e.g. the false IDOR: "productIds 16-20 are hidden" while
-    # endpoint_discovery already listed productId=16..20 as linked from the home
-    # page). Deterministic engine signals are NEVER subjected to premise-doubt.
-
-    _PREMISE_HIDDEN_MARKERS = (
-        "hidden", "beyond", "out of range", "outside the", "not public", "non-public",
-        "nonpublic", "private", "admin-only", "admin only", "privileged", "inaccessible",
-        "not accessible", "no access", "unauthorized", "higher id", "higher-id",
-        "not linked", "unlinked", "restricted",
+    # TARGETED contradiction detector (workstream F / F1 -- NOT general semantic
+    # verification). It distinguishes two kinds of claim and only ever acts on the
+    # first:
+    #   * REACHABILITY claim ("id 16 is hidden / not linked / beyond the public
+    #     range") -- CONTRADICTED when the store shows that same param=value IS a
+    #     publicly discovered endpoint value.
+    #   * AUTHORIZATION-boundary claim ("accessing id 16 exposes ANOTHER user's
+    #     data") -- a public link is the PREMISE of such an IDOR, NOT a refutation,
+    #     so it is NEVER demoted on reachability grounds (the F1 false-negative the
+    #     previous broad-marker version caused: a genuine IDOR killed just because
+    #     the id appeared in endpoint discovery and the word "private" was present).
+    # When it cannot positively establish a same-claim reachability contradiction
+    # (different parameter, no public match, ambiguous), it leaves strength
+    # UNCHANGED -- prefer not-demoting a possibly-real bug.
+    _REACHABILITY_MARKERS = (
+        "hidden", "not linked", "unlinked", "beyond", "out of range", "outside the",
+        "higher id", "higher-id", "not public", "non-public", "nonpublic",
+        "public range", "not discoverable", "does not appear", "not reachable",
+        "not exposed", "not listed",
+    )
+    # A public link does NOT contradict any of these -- they are authorization /
+    # cross-principal claims, which a reachable id is consistent with, not against.
+    _AUTHZ_PRINCIPAL_MARKERS = (
+        "another user", "other user", "other users", "another account", "other account",
+        "someone else", "different user", "different account", "not your", "cross-user",
+        "other principal", "another principal", "other customer", "another customer",
+        "another person", "other people", "another's", "other user's", "another user's",
+        "someone else's", "other users'",
     )
 
-    def _known_public_values(self, evidence_store) -> Dict[str, str]:
-        """Map each value the store has recorded as PUBLICLY observed (a query-param
-        value in a discovered endpoint/url) -> the obs_id that first showed it. This
-        is the 'known facts' side of the premise cross-check."""
+    def _known_public_values(self, evidence_store) -> Dict[str, Tuple[str, set]]:
+        """value -> (first obs_id that showed it, set of query-param NAMES, lowercased,
+        that carried it) for every query-param value the store recorded as a PUBLICLY
+        discovered endpoint value. The param-name set is what lets the cross-check
+        require the SAME parameter, not merely the same number (F1)."""
         from urllib.parse import urlsplit, parse_qsl
-        known: Dict[str, str] = {}
+        known: Dict[str, Tuple[str, set]] = {}
         for obs in getattr(evidence_store, "observations", {}).values():
             facts = getattr(obs, "parsed_facts", None) or {}
             if not isinstance(facts, dict):
@@ -397,10 +414,13 @@ class BaseAgent:
                     query = urlsplit(u).query
                 except Exception:
                     continue
-                for _nm, val in parse_qsl(query, keep_blank_values=True):
+                for nm, val in parse_qsl(query, keep_blank_values=True):
                     val = (val or "").strip()
-                    if val:
-                        known.setdefault(val, obs.obs_id)
+                    if not val:
+                        continue
+                    if val not in known:
+                        known[val] = (obs.obs_id, set())
+                    known[val][1].add((nm or "").strip().lower())
         return known
 
     @staticmethod
@@ -419,20 +439,27 @@ class BaseAgent:
         return " ".join(p for p in parts if p)
 
     def _premise_contradiction(self, premise_text, evidence_store):
-        """Return (contradicted, message, contradicting_obs_id). Contradiction fires
-        ONLY when the premise frames specific value(s) as hidden/beyond-range/private
-        AND those exact values are present in the store as publicly discovered
-        endpoint values. No hidden-ness claim, or no overlap with known-public
-        values, => NOT a contradiction (absence of corroboration is not
-        contradiction)."""
+        """Return (contradicted, message, contradicting_obs_id). TARGETED, not
+        general semantic verification. Fires ONLY for a same-claim REACHABILITY
+        contradiction: the premise says a specific id/value is hidden / not
+        publicly linked / beyond the public range, AND the store shows that SAME
+        param=value as a publicly discovered endpoint value. An AUTHORIZATION
+        claim (another user's data) is never demoted on reachability grounds; a
+        different-parameter claim, a value never seen public, or an ambiguous
+        premise leaves strength UNCHANGED (prefer not-demoting a real bug)."""
         import re as _re
         text = (premise_text or "").lower()
         if not text:
             return (False, "", None)
-        if not any(m in text for m in self._PREMISE_HIDDEN_MARKERS):
-            return (False, "", None)  # no "hidden/beyond/private" claim -> nothing to contradict
+        # (1) Authorization-boundary claim -> a public/reachable id does not
+        #     contradict it (it is the IDOR's premise). Never demote.
+        if any(m in text for m in self._AUTHZ_PRINCIPAL_MARKERS):
+            return (False, "", None)
+        # (2) Only a REACHABILITY claim can be contradicted by a public link.
+        if not any(m in text for m in self._REACHABILITY_MARKERS):
+            return (False, "", None)
+        # (3) Claimed values (+ simple ranges).
         claimed = set(_re.findall(r"\d+", text))
-        # Expand simple numeric ranges: "16-20", "16 to 20", "16..20", "16 through 20".
         for a, b in _re.findall(r"(\d+)\s*(?:-|to|\.\.|through|–)\s*(\d+)", text):
             try:
                 lo, hi = int(a), int(b)
@@ -443,15 +470,47 @@ class BaseAgent:
         if not claimed:
             return (False, "", None)
         known = self._known_public_values(evidence_store)
-        hits = [(v, known[v]) for v in claimed if v in known]
+        matched = [(v, known[v][0], known[v][1]) for v in claimed if v in known]
+        if not matched:
+            return (False, "", None)
+        # (4) PARAM-NAME PRECISION: if the premise names a parameter (e.g.
+        #     "productId=16" / "orderId 16"), require it to match the store param
+        #     that carried the value. A claim about a DIFFERENT parameter is not a
+        #     contradiction. Only when the premise names NO parameter do we fall
+        #     back to value-only matching (the canonical "16-20 are hidden" shape).
+        # Generic English/quantifier tokens that precede a number but are NOT a
+        # parameter name -- ignore them so a premise like "ids 16-18 are hidden"
+        # (no real param named) still falls back to value-only matching.
+        _PARAM_STOPWORDS = {
+            "id", "ids", "value", "values", "number", "numbers", "range", "ranges",
+            "to", "between", "and", "the", "of", "in", "at", "is", "are", "from",
+            "through", "beyond", "than", "up", "over", "under", "about", "around",
+            "post", "get", "http", "https", "status", "code", "page", "pages",
+        }
+        premise_params = {
+            m.lower() for m in _re.findall(r"([a-zA-Z][\w\-]*)\s*=?\s*\d+", text)
+            if m.lower() not in _PARAM_STOPWORDS
+        }
+
+        def _param_ok(store_params):
+            if not premise_params:
+                return True  # premise named no parameter -> value-only fallback
+            for pp in premise_params:
+                for sp in store_params:
+                    if pp == sp or pp in sp or sp in pp:
+                        return True
+            return False
+
+        hits = [(v, oid) for (v, oid, sp) in matched if _param_ok(sp)]
         if not hits:
-            return (False, "", None)  # premise not contradicted by anything on record
+            return (False, "", None)  # named a different parameter -> not a contradiction
         shown = ", ".join(sorted({v for v, _ in hits}, key=lambda s: (len(s), s)))
         obs_id = hits[0][1]
         return (True,
-                (f"premise claims value(s) {{{shown}}} are hidden/beyond-range/private, but they "
-                 f"appear as PUBLICLY discovered endpoint values in observation {obs_id} -- the "
-                 f"store's recorded facts contradict the premise"),
+                (f"premise claims value(s) {{{shown}}} are hidden / not publicly linked / beyond "
+                 f"the public range, but the store shows that same param=value as a PUBLICLY "
+                 f"discovered endpoint value in observation {obs_id} (reachability contradiction "
+                 f"only -- NOT an authorization-boundary judgement)"),
                 obs_id)
 
     def _premise_survives(self, action_id, hypothesis, vuln_signal, evidence_store):

@@ -94,6 +94,17 @@ def _truncate(s: str, n: int = 400) -> str:
     return s if len(s) <= n else s[: n - 3] + "..."
 
 
+def _persisted_lab_name(lab_name: str) -> str:
+    """F3: in blind mode, NEVER persist the operator-supplied --name -- it can be
+    the real lab title (the answer key), which would leak into the training data
+    independently of stdout scrubbing. Anonymize it to a neutral placeholder
+    everywhere it flows into stored data (ChatML user prompt, raw trajectory).
+    Non-blind runs keep the real name."""
+    if os.environ.get("PENTEST_BLIND_LAB") == "1":
+        return "the target lab"
+    return lab_name
+
+
 def _write_raw_trajectory(lab_url: str, lab_name: str, result: dict, history: list) -> None:
     RAW_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     record = {
@@ -291,8 +302,15 @@ def run_lab(lab_url: str, lab_name: str = "", max_steps: int = 25, verbose: bool
         print("=" * 70)
         print(json.dumps(result, indent=2, default=str))
 
-    _write_raw_trajectory(lab_url, lab_name, result, history)
-    chatml_record = _build_chatml_record(lab_url, lab_name, result, history, registry)
+    # BLIND METADATA LEAK FIX (workstream F / F3): the operator-supplied --name can
+    # be the REAL lab title (e.g. "Exploiting XXE to perform SSRF attacks"), which
+    # leaks into the persisted training data (the ChatML user prompt, the raw
+    # trajectory) INDEPENDENTLY of stdout scrubbing. In blind mode, anonymize the
+    # name everywhere it flows into stored data. Non-blind runs keep the real name.
+    persisted_name = _persisted_lab_name(lab_name)
+
+    _write_raw_trajectory(lab_url, persisted_name, result, history)
+    chatml_record = _build_chatml_record(lab_url, persisted_name, result, history, registry)
     CHATML_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
     with open(CHATML_LOG_PATH, "a", encoding="utf-8") as f:
         f.write(json.dumps(chatml_record) + "\n")

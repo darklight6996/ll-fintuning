@@ -2974,3 +2974,62 @@ history and training trajectories). Implementation log entry appended below afte
   -- the fail-safe only catches MISSING/unparseable metadata, not WRONG metadata. sqlmap egress routing
   is a documented weaker guarantee (above).
 - status: done; committing E1+E2+E3 together.
+
+### [2026-11-29 12:40 +05:00] claude-opus — workstream F: correctness fixes to the D-1 confirmation layer (both directions); 612 passed/8 skipped
+- scope: workstream F ONLY (agents/base_agent.py, core/investigation.py, run_portswigger_lab.py + its
+  test). Did NOT touch E1/E2/E3, de-castration, or D2. These are fewer-false-positives-WITHOUT-new-
+  false-negatives fixes to code I wrote in D-1.
+
+- F1 -- PREMISE-CHECK PRECISION (_premise_contradiction + _known_public_values):
+  * DEFECT (D-1): it extracted EVERY number + used broad markers that included authorization words
+    ("private", "unauthorized", "admin-only"), and compared against query-param VALUES without requiring
+    the parameter NAME to match. So "productId=16 exposed another user's private record" was wrongly
+    DEMOTED just because 16 is in endpoint discovery and "private" appears -- killing a GENUINE IDOR.
+  * FIX: (a) REACHABILITY vs AUTHORIZATION split -- a claim containing a cross-principal marker
+    (_AUTHZ_PRINCIPAL_MARKERS: "another user", "other user's", "someone else", ...) is NEVER demoted on
+    reachability grounds (a public/reachable id is the PREMISE of an IDOR, not a refutation). Only a
+    REACHABILITY claim (_REACHABILITY_MARKERS: "hidden", "not linked", "beyond", "public range", ...)
+    can be contradicted. Dropped the authz-ish words from the contradiction markers entirely.
+    (b) PARAM-NAME PRECISION -- _known_public_values now records value -> (obs_id, {param names}); a
+    contradiction requires the premise's named parameter to match the store param that carried the value
+    (containment-tolerant for plural/singular, with a stopword filter so generic words like "ids"/
+    "range"/"to" are NOT treated as param names). A premise naming a DIFFERENT param than the store is
+    not demoted. (c) When it cannot positively establish a same-claim reachability contradiction, it
+    LEAVES strength unchanged. Naming/docs kept honest: a targeted contradiction detector, not general
+    semantic verification.
+  * F1 tests: genuine IDOR ("another user's private record", 16 public) -> stays proven; false shape
+    ("16-20 are hidden / beyond the public range", 16-20 linked) -> still demoted to lead;
+    different-parameter claim (store productId, claim orderId) -> not demoted.
+
+- F2 -- DEDUP IDENTITY = THE ACTUAL CLAIM (_claim_key + record_finding merge):
+  * DEFECT (D-1): _claim_key was vuln_class alone, so record_finding merged any two findings that shared
+    an observation + class -- two DISTINCT IDORs/SSRFs sharing a broad endpoint-discovery observation got
+    collapsed into one.
+  * FIX: _claim_key = (vuln_class, endpoint path(s), parameter(s)) extracted from the CLAIM statement
+    (hypothesis description/premise + title), NOT from a shared evidence dump. Two findings merge ONLY
+    when class + endpoint + param all match. When no endpoint/param detail is extractable, it falls back
+    to (class + normalized title) -- still never class-alone. On a genuine merge it now COMBINES
+    title/description/evidence/repro-steps instead of silently dropping the second's detail.
+  * F2 tests: two distinct IDORs on different endpoints/params sharing one endpoint-discovery obs -> TWO
+    findings, proven_finding_count == 2; the SAME claim via two paths -> ONE finding, count == 1, second
+    path's evidence merged in.
+
+- F3 -- BLIND --name METADATA LEAK (run_portswigger_lab.py):
+  * DEFECT: the ChatML user prompt + raw trajectory were built with lab_name (from --name), which can be
+    the REAL lab title -- leaking into training data independently of stdout scrubbing.
+  * FIX: new _persisted_lab_name() returns "the target lab" when PENTEST_BLIND_LAB=1, used for BOTH the
+    raw-trajectory writer and the ChatML builder. Non-blind runs keep the real name.
+  * F3 tests: a --blind name "Exploiting XXE to perform SSRF attacks" appears in neither the ChatML
+    record text nor the raw trajectory file; a non-blind name is preserved.
+
+- D-1 tests updated to match the corrected F1/F2 semantics (NOT weakened -- the invariants still hold):
+  the validation-rejection test now uses a pure reachability premise (its old evidence made an
+  authorization claim, which F1 correctly protects); the same-claim dedup test now uses matching
+  endpoint+param (F2 identity) instead of same-class-different-title.
+- FULL SUITE (on the machine): `python -m pytest` = 612 passed, 8 skipped, 14 warnings. Zero regressions.
+  Diff: agents/base_agent.py, core/investigation.py, run_portswigger_lab.py, tests/test_premise_crosscheck.py.
+- known limitations: the reachability-vs-authorization split is marker-based; a reachability claim worded
+  without any listed marker is left unchanged (prefers not-demoting). F2 endpoint/param extraction is
+  text-based from the claim statement, so two phrasings of the same claim that name the endpoint/param
+  differently would not merge (two findings, never a wrong merge) -- the safe direction.
+- status: done, NOT committed yet.

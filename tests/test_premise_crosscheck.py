@@ -74,17 +74,19 @@ def test_false_idor_premise_contradicted_demoted_to_lead():
 
 def test_false_idor_validation_rejected_on_premise_contradiction():
     """The record_validation gate also rejects a model-authored 'supports' whose
-    premise the store contradicts."""
+    REACHABILITY premise the store contradicts. (F1: the evidence must not itself
+    make an authorization claim -- that would correctly be protected; this is a
+    pure 'these ids are beyond the public range' false claim.)"""
     a = _agent()
     store = EvidenceStore()
     ep = _endpoint_obs(20)
-    ss = _selfscript_obs("productId=17 leaked another user's record 'ADMIN-GC-9911'")
+    ss = _selfscript_obs("productId=17 returned HTTP 200 with a product page")
     store.add_observation(ep)
     store.add_observation(ss)
     hyp = Hypothesis(observation_ids=[ss.obs_id], description="x", validation_test="self_script",
                      vuln_class="idor", premise="productId 17 is hidden / beyond public range")
     store.add_hypothesis(hyp)
-    ok, why = a._validate_supports_claim(ss, "productId=17 leaked a record", evidence_store=store, hypothesis=hyp)
+    ok, why = a._validate_supports_claim(ss, "productId=17 returned a page", evidence_store=store, hypothesis=hyp)
     assert ok is False
     assert "premise contradiction" in why.lower()
 
@@ -180,18 +182,22 @@ def _proven_finding(store, obs, vuln_class, title):
 
 def test_dedup_same_claim_same_obs_counts_once():
     """Both the automatic and manual promotion paths ultimately call
-    EvidenceStore.record_finding; two calls for the SAME claim + overlapping
-    observation must yield exactly ONE Finding, proven_finding_count == 1."""
+    EvidenceStore.record_finding; two calls for the SAME claim (same
+    endpoint+param, F2) + overlapping observation must yield exactly ONE Finding,
+    proven_finding_count == 1, with merged detail."""
     store = EvidenceStore()
     obs = _selfscript_obs("ssrf confirmed", vuln_class="ssrf")
     store.add_observation(obs)
-    f1, _m1 = _proven_finding(store, obs, "ssrf", "SSRF via stockApi")
-    f2, m2 = _proven_finding(store, obs, "ssrf", "SSRF via stockApi (again)")
+    # Same claim: same class + same endpoint + same param (different wording).
+    f1, _m1 = _proven_finding(store, obs, "ssrf", "SSRF on /product/stock via stockApi=INTERNAL")
+    f2, m2 = _proven_finding(store, obs, "ssrf", "SSRF confirmed on /product/stock via stockApi=INTERNAL (second path)")
     assert f1 is not None and f2 is not None
     assert f2.finding_id == f1.finding_id      # merged into the existing one
     assert "merged" in m2.lower()
     assert len(store.findings) == 1
     assert store.proven_finding_count == 1
+    # Merged detail from the second finding is combined, not dropped.
+    assert "second path" in f1.title or "second path" in f1.description
 
 
 def test_dedup_does_not_collapse_distinct_vulns_on_shared_obs():
@@ -228,6 +234,134 @@ def test_dedup_merge_upgrades_strength():
     assert proven.finding_id == lead.finding_id
     assert len(store.findings) == 1
     assert store.proven_finding_count == 1
+
+
+# ===========================================================================
+# WORKSTREAM F -- correctness fixes to the D-1 layer (both directions)
+# ===========================================================================
+
+# --- F1: premise-check precision (reachability vs authorization, param match) ---
+
+def test_f1_genuine_idor_authorization_claim_survives():
+    """'productId=16 exposed another user's private record', with 16 present in
+    endpoint_discovery, must NOT be demoted -- a public link is the PREMISE of an
+    IDOR, not a refutation (the F1 false-negative the broad-marker version caused)."""
+    a = _agent()
+    store = EvidenceStore()
+    ep = _endpoint_obs(20)
+    ss = _selfscript_obs("productId=16 exposed another user's private record 'ORD-5531'")
+    store.add_observation(ep)
+    store.add_observation(ss)
+    hyp = Hypothesis(observation_ids=[ss.obs_id], description="IDOR", validation_test="self_script",
+                     vuln_class="idor",
+                     premise="productId=16 exposed another user's private record")
+    store.add_hypothesis(hyp)
+    _confirm(store, hyp, ss)
+    strength, reason = a._compute_finding_strength(hyp.hyp_id, store)
+    assert strength == "proven", (strength, reason)
+
+
+def test_f1_false_reachability_shape_still_demoted():
+    """The original false shape ('16-20 are hidden / beyond the public range') while
+    the store shows 16-20 linked -> STILL demoted to lead."""
+    a = _agent()
+    store = EvidenceStore()
+    ep = _endpoint_obs(20)
+    ss = _selfscript_obs("ids 16-20 returned product pages")
+    store.add_observation(ep)
+    store.add_observation(ss)
+    hyp = Hypothesis(observation_ids=[ss.obs_id], description="x", validation_test="self_script",
+                     vuln_class="idor", premise="16-20 are hidden / beyond the public range")
+    store.add_hypothesis(hyp)
+    _confirm(store, hyp, ss)
+    strength, reason = a._compute_finding_strength(hyp.hyp_id, store)
+    assert strength == "lead", (strength, reason)
+
+
+def test_f1_different_parameter_not_spuriously_demoted():
+    """A hidden-claim about a DIFFERENT parameter than the store's facts (store has
+    productId; claim is about orderId) is not spuriously demoted."""
+    a = _agent()
+    store = EvidenceStore()
+    ep = _endpoint_obs(20)   # store knows productId=1..20
+    ss = _selfscript_obs("orderId=16 returned HTTP 200")
+    store.add_observation(ep)
+    store.add_observation(ss)
+    hyp = Hypothesis(observation_ids=[ss.obs_id], description="x", validation_test="self_script",
+                     vuln_class="idor", premise="orderId=16 is hidden / beyond the public range")
+    store.add_hypothesis(hyp)
+    _confirm(store, hyp, ss)
+    strength, _ = a._compute_finding_strength(hyp.hyp_id, store)
+    assert strength == "proven"
+
+
+# --- F2: dedup identity = the actual claim (class + endpoint + param) -------
+
+def _distinct_finding(store, obs, desc, title, vuln_class="idor", ev="e"):
+    h = Hypothesis(observation_ids=[obs.obs_id], description=desc,
+                   validation_test="self_script", vuln_class=vuln_class)
+    store.add_hypothesis(h)
+    store.add_validation(Validation(hypothesis_id=h.hyp_id, action_id="self_script",
+                                    observation=obs, verdict="supports", reasoning="r"))
+    return store.record_finding(hypothesis_id=h.hyp_id, title=title, description=desc,
+                                severity="high", affected_target="h.example",
+                                evidence_summary=ev, strength="proven")
+
+
+def test_f2_two_distinct_idors_on_shared_obs_both_count():
+    """Two distinct IDORs on different endpoints/params sharing ONE
+    endpoint-discovery observation -> TWO findings; proven_finding_count == 2."""
+    store = EvidenceStore()
+    shared = _endpoint_obs(20)          # the broad shared observation
+    store.add_observation(shared)
+    f1, _ = _distinct_finding(store, shared, "IDOR on /account via accountId=5 exposes another user",
+                              "IDOR /account accountId")
+    f2, _ = _distinct_finding(store, shared, "IDOR on /order via orderId=9 exposes another user",
+                              "IDOR /order orderId")
+    assert f1.finding_id != f2.finding_id   # different endpoint+param -> NOT merged
+    assert len(store.findings) == 2
+    assert store.proven_finding_count == 2
+
+
+def test_f2_same_claim_auto_and_manual_merge_with_combined_detail():
+    """The SAME claim (same endpoint+param) reached via the automatic and manual
+    paths -> ONE finding; count == 1; the second path's evidence is merged in."""
+    store = EvidenceStore()
+    obs = _selfscript_obs("ssrf confirmed", vuln_class="ssrf")
+    store.add_observation(obs)
+    fa, _ = _distinct_finding(store, obs, "SSRF on /product/stock via stockApi",
+                              "auto SSRF", vuln_class="ssrf", ev="auto evidence body")
+    fm, msg = _distinct_finding(store, obs, "SSRF on /product/stock via stockApi",
+                                "manual SSRF", vuln_class="ssrf", ev="manual evidence body")
+    assert fa.finding_id == fm.finding_id
+    assert "merged" in msg.lower()
+    assert len(store.findings) == 1
+    assert store.proven_finding_count == 1
+    assert "manual evidence body" in fa.evidence_summary   # combined, not dropped
+
+
+# --- F3: blind --name metadata leak -----------------------------------------
+
+def test_f3_blind_name_is_anonymized(monkeypatch, tmp_path):
+    import run_portswigger_lab as rpl
+    monkeypatch.setenv("PENTEST_BLIND_LAB", "1")
+    real = "Exploiting XXE to perform SSRF attacks"
+    name = rpl._persisted_lab_name(real)
+    assert name == "the target lab"
+    # ChatML record (user prompt) must not carry the real title.
+    rec = rpl._build_chatml_record("https://h.example/", name,
+                                   {"status": "x", "steps_run": 0, "findings_count": 0}, [], registry=None)
+    assert "Exploiting XXE" not in rec["text"]
+    # Raw trajectory file must not carry the real title.
+    monkeypatch.setattr(rpl, "RAW_LOG_PATH", tmp_path / "raw.jsonl")
+    rpl._write_raw_trajectory("https://h.example/", name, {"status": "x"}, [])
+    assert "Exploiting XXE" not in (tmp_path / "raw.jsonl").read_text(encoding="utf-8")
+
+
+def test_f3_nonblind_name_allowed(monkeypatch):
+    import run_portswigger_lab as rpl
+    monkeypatch.delenv("PENTEST_BLIND_LAB", raising=False)
+    assert rpl._persisted_lab_name("SQLi in WHERE clause") == "SQLi in WHERE clause"
 
 
 if __name__ == "__main__":
