@@ -383,6 +383,57 @@ class BaseAgent:
         for w in WEAK:
             if w in basis:
                 return "lead", "confirmation rests on a weak signal (%r)" % w.strip()
+
+        # VALIDATION RUN 1 FALSE-POSITIVE FIX (2026-11-30): a MODEL-AUTHORED probe
+        # must not reach 'proven' on a BARE status/length/size differential with no
+        # positive, class-specific signal. Observed live (blind lab 0ac000bc...):
+        # productId=1' returned HTTP 400 with the app's OWN benign "Invalid product
+        # ID" validation body (len 20); a self_script reported confirmed=True SQLi
+        # whose entire evidence was "Status: 400 / Length: 20 / Diff: 4814 /
+        # Snippet: Invalid product ID" -- a bare response differential against a
+        # benign error page, promoted to PROVEN (twice). That slipped the WEAK list
+        # because it used "Diff:"/"Status:"/"Length:" tokens, not the words
+        # "differ"/"divergence"/"changed". A differential ALONE is a lead, never
+        # proof -- the same fact-is-proof discipline the typed engines
+        # (http_probe/ssrf_probe/xxe_probe) already enforce (a real oracle hit: a
+        # SQL-error signature, an /etc/passwd read, extracted data, an executed
+        # XSS canary, an open-redirect Location match, or an out-of-band
+        # interaction), now extended to model-authored self_script/nuclei signals.
+        # Time-based blind proof and invariant violations are POSITIVE signals and
+        # keep 'proven' (handled above / listed below); non-differential evidence is
+        # unaffected (falls through to 'proven' exactly as before).
+        _POSITIVE_SIGNALS = (
+            # SQL: an actual DB error signature or extracted data (not a diff)
+            "sql syntax", "syntax error", "unterminated", "unclosed quotation",
+            "quoted string not properly terminated", "ora-0", "sqlstate", "mysql_fetch",
+            "you have an error in your sql", "sqlite3.operationalerror", "incorrect syntax near",
+            "information_schema", "@@version", "group_concat", "union select returned",
+            # time-based blind is a real positive proof
+            "sleep(", "waitfor delay", "time-based", "pg_sleep", "benchmark(",
+            # data / secret extraction
+            "extracted", "dumped", "password hash", "credential", "api key",
+            "/etc/passwd", "root:x:0:0", "returned rows", "exfiltrat",
+            # executed client-side payload
+            "canary executed", "alert fired", "dialog fired", "script executed",
+            "executed in the target origin",
+            # open redirect / out-of-band
+            "location host matches", "redirect whose location", "oob interaction",
+            "out-of-band interaction", "dns interaction", "http interaction",
+            "collaborator", "callback received", "interaction attributable",
+        )
+        _BARE_DIFF_MARKERS = (
+            "diff:", "diff=", "length:", "len=", "response length", "response size",
+            "status:", "status=", "content-length", "length difference",
+            "size difference", "len diff", "body differs", "length delta",
+        )
+        has_positive = any(p in basis for p in _POSITIVE_SIGNALS)
+        if not has_positive and any(m in basis for m in _BARE_DIFF_MARKERS):
+            return "lead", (
+                "confirmation rests on a bare status/length/size differential with no positive "
+                "class signal (no SQL-error signature, extracted data, executed payload, "
+                "redirect match, or out-of-band interaction) -- a differential alone is a lead, "
+                "not proof"
+            )
         return "proven", "concrete evidence captured"
 
     # ------------------------------------------------------------------
