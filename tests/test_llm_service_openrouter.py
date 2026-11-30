@@ -94,5 +94,75 @@ def test_openrouter_generate_reraises_on_transport_failure_no_silent_fallback(mo
         svc.generate("test prompt")
 
 
+def _svc(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test-123")
+    monkeypatch.setenv("OPENROUTER_MODEL", "anthropic/claude-3.5-sonnet")
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    return LLMService(verbose=False)
+
+
+class _OkResp:
+    def read(self):
+        return json.dumps({"choices": [{"message": {"content": "recovered"}}]}).encode("utf-8")
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        return False
+
+
+def test_openrouter_retries_429_then_succeeds(monkeypatch):
+    # VALIDATION RUN 2 fix: a 429 must be retried with backoff, not fail the step.
+    monkeypatch.setenv("OPENROUTER_MAX_RETRIES", "4")
+    svc = _svc(monkeypatch)
+    import time, urllib.error, urllib.request
+    monkeypatch.setattr(time, "sleep", lambda s: None)   # no real waiting
+    calls = {"n": 0}
+
+    def fake_urlopen(req, timeout=None):
+        calls["n"] += 1
+        if calls["n"] <= 2:                               # 429 twice, then OK
+            raise urllib.error.HTTPError("u", 429, "Too Many Requests", None, None)
+        return _OkResp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    assert svc.generate("p") == "recovered"
+    assert calls["n"] == 3                                # 2 retries + success
+
+
+def test_openrouter_429_exhausts_retries_then_reraises(monkeypatch):
+    # Fail-loud preserved: after the retry budget, the 429 is re-raised.
+    monkeypatch.setenv("OPENROUTER_MAX_RETRIES", "2")
+    svc = _svc(monkeypatch)
+    import time, urllib.error, urllib.request
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def fake_urlopen(req, timeout=None):
+        calls["n"] += 1
+        raise urllib.error.HTTPError("u", 429, "Too Many Requests", None, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(urllib.error.HTTPError):
+        svc.generate("p")
+    assert calls["n"] == 3                                # initial + 2 retries
+
+
+def test_openrouter_non_retryable_4xx_reraises_immediately(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_MAX_RETRIES", "4")
+    svc = _svc(monkeypatch)
+    import time, urllib.error, urllib.request
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def fake_urlopen(req, timeout=None):
+        calls["n"] += 1
+        raise urllib.error.HTTPError("u", 400, "Bad Request", None, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(urllib.error.HTTPError):
+        svc.generate("p")
+    assert calls["n"] == 1                                # a real error is NOT retried
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
