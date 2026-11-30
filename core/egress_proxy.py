@@ -99,6 +99,30 @@ class EgressPolicy:
             if collab:
                 allowed.add(collab)
 
+        # DC-4 PART 4: auto-allowlist the ACTIVE OOB server host so ssrf_probe --oob
+        # / xxe_probe --oob can register+poll WITHOUT a manual PENTEST_OOB_HOST (the
+        # client defaults to PENTEST_OOB_SERVER / a public interactsh server). An
+        # EXPLICIT PENTEST_OOB_SERVER is honored on ANY engagement (the operator
+        # chose it); the PUBLIC default is auto-added only on a LAB (fake callback
+        # data). On a REAL target with no explicit server, nothing is added -- the
+        # operator must name a trusted OOB server so live callback data never
+        # transits a third party (the D2 self-hosted boundary). Only this ONE host
+        # is added; everything else stays destination-locked. Honors PENTEST_DISABLE_OOB=1.
+        if os.environ.get("PENTEST_DISABLE_OOB") != "1":
+            explicit_oob = os.environ.get("PENTEST_OOB_SERVER", "")
+            if explicit_oob.strip():
+                h = _extract_host(explicit_oob)
+                if h:
+                    allowed.add(h)
+            elif target_kind == "lab":
+                try:
+                    from core.tools.oob_client import InteractshClient
+                    h = (InteractshClient().server_host or "").lower()
+                    if h:
+                        allowed.add(h)
+                except Exception:
+                    pass
+
         oos = [str(x).strip().lower() for x in (getattr(scope, "out_of_scope", []) or []) if str(x).strip()]
         single_host = bool(getattr(scope, "single_host_only", False))
 

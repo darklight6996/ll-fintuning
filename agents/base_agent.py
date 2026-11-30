@@ -185,6 +185,34 @@ class BaseAgent:
         except Exception:
             pass
 
+    @staticmethod
+    def _compute_retry_budget_status(execution_history):
+        """DC-4 PART 3: the retry counts shown to the planner must match the Gate-0
+        scoping. A DYNAMIC probe (self_script / http_probe / raw_http / browser_exec
+        / race_probe / xxe_probe / ssrf_probe) is budgeted PER-ENDPOINT by
+        command_executor Gate 0, so its displayed count is the MAX over endpoint
+        scopes (the most any single endpoint has been tried) -- NEVER the global
+        sum, which falsely read as 'exhausted' (e.g. 'self_script: 8/4') even though
+        a NEW endpoint/param gets a fresh budget. One-shot recon sweeps and every
+        other action keep the GLOBAL per-action_id count (they ARE globally capped).
+        """
+        from core.action_contract import is_dynamic_probe
+        counts = {}
+        dyn_scope_counts = {}
+        for entry in execution_history or []:
+            act_id = entry.get("action_id")
+            if not act_id:
+                continue
+            if is_dynamic_probe(act_id):
+                scope_key = entry.get("endpoint_scope") or "(unscoped)"
+                d = dyn_scope_counts.setdefault(act_id, {})
+                d[scope_key] = d.get(scope_key, 0) + 1
+            else:
+                counts[act_id] = counts.get(act_id, 0) + 1
+        for act_id, scopes in dyn_scope_counts.items():
+            counts[act_id] = max(scopes.values()) if scopes else 0
+        return counts
+
     _MODEL_AUTHORED_ACTIONS = {"self_script", "nuclei_template"}
 
     # Shared rigor vocabulary (factored out 2026-11-26 so _confirmation_strength
@@ -384,55 +412,65 @@ class BaseAgent:
             if w in basis:
                 return "lead", "confirmation rests on a weak signal (%r)" % w.strip()
 
-        # VALIDATION RUN 1 FALSE-POSITIVE FIX (2026-11-30): a MODEL-AUTHORED probe
-        # must not reach 'proven' on a BARE status/length/size differential with no
-        # positive, class-specific signal. Observed live (blind lab 0ac000bc...):
-        # productId=1' returned HTTP 400 with the app's OWN benign "Invalid product
-        # ID" validation body (len 20); a self_script reported confirmed=True SQLi
-        # whose entire evidence was "Status: 400 / Length: 20 / Diff: 4814 /
-        # Snippet: Invalid product ID" -- a bare response differential against a
-        # benign error page, promoted to PROVEN (twice). That slipped the WEAK list
-        # because it used "Diff:"/"Status:"/"Length:" tokens, not the words
-        # "differ"/"divergence"/"changed". A differential ALONE is a lead, never
-        # proof -- the same fact-is-proof discipline the typed engines
-        # (http_probe/ssrf_probe/xxe_probe) already enforce (a real oracle hit: a
-        # SQL-error signature, an /etc/passwd read, extracted data, an executed
-        # XSS canary, an open-redirect Location match, or an out-of-band
-        # interaction), now extended to model-authored self_script/nuclei signals.
-        # Time-based blind proof and invariant violations are POSITIVE signals and
-        # keep 'proven' (handled above / listed below); non-differential evidence is
-        # unaffected (falls through to 'proven' exactly as before).
-        _POSITIVE_SIGNALS = (
-            # SQL: an actual DB error signature or extracted data (not a diff)
-            "sql syntax", "syntax error", "unterminated", "unclosed quotation",
-            "quoted string not properly terminated", "ora-0", "sqlstate", "mysql_fetch",
-            "you have an error in your sql", "sqlite3.operationalerror", "incorrect syntax near",
-            "information_schema", "@@version", "group_concat", "union select returned",
-            # time-based blind is a real positive proof
-            "sleep(", "waitfor delay", "time-based", "pg_sleep", "benchmark(",
-            # data / secret extraction
-            "extracted", "dumped", "password hash", "credential", "api key",
-            "/etc/passwd", "root:x:0:0", "returned rows", "exfiltrat",
-            # executed client-side payload
-            "canary executed", "alert fired", "dialog fired", "script executed",
-            "executed in the target origin",
-            # open redirect / out-of-band
-            "location host matches", "redirect whose location", "oob interaction",
-            "out-of-band interaction", "dns interaction", "http interaction",
-            "collaborator", "callback received", "interaction attributable",
-        )
+        # VALIDATION RUN 1 fix + DC-4 PART 1 (2026-11-30): a MODEL-AUTHORED probe
+        # (self_script/nuclei_template) drops to 'lead' ONLY when its evidence is a
+        # BARE DIFFERENTIAL ALONE -- status/length/size deltas with NO concrete
+        # corroborating content. It STAYS 'proven', CLASS-AGNOSTICALLY, whenever the
+        # evidence carries concrete content that corroborates the claim: extracted
+        # data (an email / credential / token value / file line / DB row), a
+        # reflected/executed canary, a real DB/parser/stack error signature, a
+        # redirect Location match, an out-of-band interaction, or a time-based
+        # delay. The discriminator is "is there concrete content beyond the diff?",
+        # NOT "is the vuln class on a whitelist". The earlier (0f64532c) whitelist
+        # was class-specific and wrongly demoted IDOR / in-band SSRF / SSTI /
+        # non-/etc/passwd XXE / auth-bypass to lead even WITH extracted data -- a
+        # false NEGATIVE. The original false POSITIVE is still caught: productId=1'
+        # -> HTTP 400 "Invalid product ID" is a bare diff against a benign error
+        # page with no concrete content -> lead. F1's premise-cross-check still
+        # guards the false-positive direction; this only governs diff-vs-content.
+        import re as _re
         _BARE_DIFF_MARKERS = (
             "diff:", "diff=", "length:", "len=", "response length", "response size",
             "status:", "status=", "content-length", "length difference",
             "size difference", "len diff", "body differs", "length delta",
         )
-        has_positive = any(p in basis for p in _POSITIVE_SIGNALS)
-        if not has_positive and any(m in basis for m in _BARE_DIFF_MARKERS):
+        # POSITIVE-RESULT phrases only (an outcome actually captured) -- deliberately
+        # NOT bare "marker"/"token"/"reflected", which also appear in negative
+        # statements ("marker NOT reflected"). Email + secret-key values are strong
+        # concrete content (an actual secret present in the response).
+        _CONCRETE_CONTENT = (
+            "extracted", "dumped", "leaked", "disclosed", "echoed", "exfiltrat",
+            "contents of", "file contents", "returned rows", "row(s) returned",
+            "reflected unescaped", "reflected and executed", "marker reflected",
+            "canary executed", "alert fired", "dialog fired", "script executed",
+            "executed in the target origin",
+            "location host matches", "redirect whose location",
+            "oob interaction", "out-of-band interaction", "dns interaction",
+            "http interaction", "callback received", "interaction attributable",
+            "sql syntax", "syntax error", "sqlstate", "ora-0", "unclosed quotation",
+            "unterminated", "you have an error in your sql", "mysql_fetch",
+            "sqlite3.operationalerror", "incorrect syntax near", "stack trace", "traceback",
+            "sleep(", "waitfor delay", "pg_sleep", "benchmark(", "time-based",
+            "root:x:0:0", "/etc/passwd", "password hash", "private key", "ssh-rsa", "bearer ",
+        )
+        _EMAIL_RE = _re.compile(r"[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}")
+        _SECRET_RE = _re.compile(
+            r"(?:akia|asia)[0-9a-z]{16}|aiza[0-9a-z_\-]{35}|gh[pousr]_[0-9a-z]{20,}|"
+            r"eyj[0-9a-z_\-]{10,}\.eyj[0-9a-z_\-]{10,}|-----begin [a-z ]*private key-----"
+        )
+        has_concrete = (
+            bool(sig.get("extracted") or sig.get("reflected") or sig.get("oob")
+                 or sig.get("marker_found"))
+            or any(t in basis for t in _CONCRETE_CONTENT)
+            or bool(_EMAIL_RE.search(basis))
+            or bool(_SECRET_RE.search(basis))
+        )
+        if any(m in basis for m in _BARE_DIFF_MARKERS) and not has_concrete:
             return "lead", (
-                "confirmation rests on a bare status/length/size differential with no positive "
-                "class signal (no SQL-error signature, extracted data, executed payload, "
-                "redirect match, or out-of-band interaction) -- a differential alone is a lead, "
-                "not proof"
+                "confirmation rests on a BARE status/length/size differential with no concrete "
+                "corroborating content (no extracted data, reflected/executed canary, DB/parser/stack "
+                "error signature, redirect match, out-of-band interaction, or time-based delay) -- "
+                "a differential alone is a lead, not proof"
             )
         return "proven", "concrete evidence captured"
 
@@ -2038,11 +2076,9 @@ class BaseAgent:
 
                 # 1. Compute retry budget status from execution history
                 execution_history = self.session_mgr.state.get("autonomous_execution_history", [])
-                retry_counts: Dict[str, int] = {}
-                for entry in execution_history:
-                    act_id = entry.get("action_id")
-                    if act_id:
-                        retry_counts[act_id] = retry_counts.get(act_id, 0) + 1
+                # DC-4 PART 3: per-endpoint scoping for dynamic probes (matches Gate 0);
+                # global per-action_id for one-shot recon sweeps.
+                retry_counts: Dict[str, int] = self._compute_retry_budget_status(execution_history)
 
                 # 2. Ask AI planner for next action or completion
                 try:

@@ -92,6 +92,15 @@ THE 6-STEP INVESTIGATOR SCAFFOLD (Reason, do not blindly scan):
 5. JUDGE THE EVIDENCE — does ONLY the vulnerability/violation explain the result? (e.g. single-use resource consumed twice, limit exceeded, negative total vs control). If not, refute and update your model.
 6. CHAIN & FOLLOW SMELLS — a confirmed primitive opens new assumptions; an anomaly that fits no class is still a lead.
 
+TOOL SELECTION (PREFER the deterministic typed engine; self_script is the FALLBACK, not the default):
+When a typed engine fits the surface, PREFER IT over self_script — it computes an objective verdict and avoids the hand-rolled-request mistakes (malformed XML, bare response diffs) that get recorded only as a LEAD:
+  - xxe_probe    — XML / SOAP / stock-check endpoints (a request body that is XML, or a *.js resource named with "xml"). For BLIND XXE (no in-band marker), set oob=true.
+  - ssrf_probe   — a URL/host-shaped or fetch/webhook/callback parameter. For a BLIND SSRF (no in-band reflection or content marker), set oob=true so the engine mints an out-of-band callback host, injects it, and confirms PROVEN only on a real interaction (no hit → an honest lead).
+  - raw_http     — HTTP request smuggling, cache / Host-header routing, anything needing exact request bytes.
+  - race_probe   — races / limit-overruns (single-use coupon, stock, balance): a sequential control vs a concurrent burst.
+  - browser_exec — DOM / reflected / stored XSS that must EXECUTE in a real browser (the canary actually runs).
+Use self_script ONLY for a surface no typed engine covers. A typed engine's confirmed verdict is trusted; a self_script must carry concrete corroborating evidence (extracted data, a reflected/executed canary, an error signature, or an out-of-band interaction) or it is recorded as a lead.
+
 DECISIONS (choose exactly one per turn):
 
 1. "update_app_model" -- record or update your working memory about the target application model:
@@ -1266,12 +1275,22 @@ class AIPlanner:
         )
 
         # Retry budget
+        # DC-4 PART 3: for a DYNAMIC probe the count is PER-ENDPOINT (the most-tried
+        # endpoint), matching the Gate-0 scoping -- so a high global total never
+        # reads as a false "exhausted" wall; a NEW endpoint/param always gets a
+        # fresh budget. One-shot sweeps keep the global count + the EXHAUSTED tag.
         retry_lines = []
         for action_id, attempts in retry_budget_status.items():
             defn = self.registry.get(action_id)
             max_r = defn.max_retries if defn else "?"
-            tag = " [EXHAUSTED -- no longer offered in REGISTERED ACTIONS above]" if action_id in exhausted_action_ids else ""
-            retry_lines.append(f"  - {action_id}: {attempts}/{max_r} attempts used{tag}")
+            if is_dynamic_probe(action_id):
+                retry_lines.append(
+                    f"  - {action_id}: {attempts}/{max_r} on the most-tried endpoint "
+                    f"(per-endpoint budget; a NEW endpoint/param gets a fresh budget)"
+                )
+            else:
+                tag = " [EXHAUSTED -- no longer offered in REGISTERED ACTIONS above]" if action_id in exhausted_action_ids else ""
+                retry_lines.append(f"  - {action_id}: {attempts}/{max_r} attempts used{tag}")
         retry_status = "\n".join(retry_lines) if retry_lines else "  (no retries recorded)"
 
         # Recent execution history (last N steps).

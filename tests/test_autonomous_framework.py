@@ -185,7 +185,11 @@ def test_lab_auto_approve_bypasses_the_non_interactive_deadlock(monkeypatch):
         action_id="self_script", phase="vuln_validation", description="model-authored probe",
         risk_level="high", params_model=HighRiskParams, command_builder="build_dummy",
     )
-    registry.register(high_risk_action, lambda p: [["echo", "probe"]])
+    # Cross-platform probe: 'echo' is a shell builtin (not an executable) on
+    # Windows, so ["echo","probe"] with shell=False raised FileNotFoundError and
+    # failed this test on Windows only. Use a real executable so the auto-approve
+    # path is exercised on every OS (product logic unchanged).
+    registry.register(high_risk_action, lambda p: [[sys.executable, "-c", "print('probe')"]])
     proposal = AIActionProposal(decision="propose_action", action_id="self_script", target="local",
                                 parameters={}, rationale="probe")
 

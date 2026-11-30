@@ -227,6 +227,9 @@ class LLMService:
         backend finds out immediately if it isn't actually serving the run.
         """
         import json as _json
+        import random as _random
+        import time as _time
+        import urllib.error
         import urllib.request
         messages = []
         if system_prompt:
@@ -246,17 +249,53 @@ class LLMService:
                 "Authorization": f"Bearer {self._openrouter_key}",
             },
         )
-        try:
-            with urllib.request.urlopen(req, timeout=self._openrouter_timeout) as resp:
-                obj = _json.loads(resp.read().decode("utf-8"))
-            choices = obj.get("choices") or []
-            content = (choices[0].get("message", {}).get("content") or "") if choices else ""
-            return content.strip()
-        except Exception as exc:
-            # Never echo the request body/headers (carries the Authorization
-            # header) -- only the exception type/message.
-            print(f"[!] OpenRouter request failed: {type(exc).__name__}: {exc}")
-            raise
+
+        # RETRY WITH BACKOFF on transient rate-limit / server errors (2026-11-30,
+        # from VALIDATION RUN 2: the free Nemotron tier returned HTTP 429 and a
+        # 40-step run aborted). Retry ONLY 429 (rate limit) and 5xx (transient
+        # server) -- a 401/400/etc is a real error and is re-raised at once. Honors
+        # the server's Retry-After when present; otherwise exponential backoff with
+        # jitter, each sleep capped. Still FAIL-LOUD: after the retry budget is
+        # spent the last error is re-raised (never a silent fallback / empty string).
+        max_retries = max(0, int(os.environ.get("OPENROUTER_MAX_RETRIES", "4")))
+        base = float(os.environ.get("OPENROUTER_BACKOFF_BASE", "2.0"))
+        cap = float(os.environ.get("OPENROUTER_BACKOFF_CAP", "30.0"))
+        _RETRYABLE = {429, 500, 502, 503, 504}
+
+        def _retry_after(exc) -> Optional[float]:
+            try:
+                ra = exc.headers.get("Retry-After") if getattr(exc, "headers", None) else None
+                return float(ra) if ra and str(ra).strip().isdigit() else None
+            except Exception:
+                return None
+
+        attempt = 0
+        while True:
+            try:
+                with urllib.request.urlopen(req, timeout=self._openrouter_timeout) as resp:
+                    obj = _json.loads(resp.read().decode("utf-8"))
+                choices = obj.get("choices") or []
+                content = (choices[0].get("message", {}).get("content") or "") if choices else ""
+                return content.strip()
+            except urllib.error.HTTPError as exc:
+                if exc.code in _RETRYABLE and attempt < max_retries:
+                    wait = _retry_after(exc)
+                    if wait is None:
+                        wait = min(cap, base * (2 ** attempt)) + _random.uniform(0, base)
+                    else:
+                        wait = min(wait, cap)
+                    attempt += 1
+                    print(f"[!] OpenRouter HTTP {exc.code} (retry {attempt}/{max_retries} "
+                          f"in {wait:.1f}s)")
+                    _time.sleep(wait)
+                    continue
+                print(f"[!] OpenRouter request failed: {type(exc).__name__}: {exc}")
+                raise
+            except Exception as exc:
+                # Never echo the request body/headers (carries the Authorization
+                # header) -- only the exception type/message.
+                print(f"[!] OpenRouter request failed: {type(exc).__name__}: {exc}")
+                raise
 
     def _ollama_generate(self, prompt: str, max_new_tokens: int = 512,
                          system_prompt: Optional[str] = None, do_sample: bool = False,
