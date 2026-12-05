@@ -211,12 +211,50 @@ def select_mode() -> str:
     return "automated" if choice.strip() == "2" else "manual"
 
 
+def _launch_autonomous(agent, legacy_planner: bool = False):
+    """Launch the autonomous assessment. DEFAULT (2026-12-06 pivot) = the
+    free-reasoning copilot (core/assistant_loop.py); --legacy-planner keeps the old
+    rigid step-by-step planner. Safety gates (scope/egress/sandbox, and interactive
+    Tier-2 approval on real targets) are identical either way."""
+    if legacy_planner or not hasattr(agent, "get_action_registry"):
+        agent.run_autonomous_default()
+        return
+    import sys as _sys
+    from core.assistant_loop import AssistantLoop
+    from core.chat_assistant import ChatAssistant
+    try:
+        from core.technique_advisor import get_technique_advisor
+        _advisor = get_technique_advisor()
+    except Exception:
+        _advisor = None
+
+    def _op_io(prompt_text: str):
+        if not _sys.stdin.isatty():
+            return None
+        try:
+            print(f"\n[COPILOT PAUSE] {prompt_text}")
+            return input("operator> ")
+        except (EOFError, KeyboardInterrupt):
+            return "stop"
+
+    loop = AssistantLoop(agent=agent, registry=agent.get_action_registry(),
+                         chat_assistant=ChatAssistant(role="planner"), advisor=_advisor,
+                         max_steps=25, operator_io=_op_io if _sys.stdin.isatty() else None)
+    result = loop.run(getattr(agent.scope, "target", ""))
+    import json as _json
+    print("\n" + "=" * 70 + "\nRESULT\n" + "=" * 70)
+    print(_json.dumps({k: v for k, v in result.items() if k != "transcript"}, indent=2, default=str))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Multi-Agent Security Assessment Framework")
     parser.add_argument("--resume", type=str, default=None, help="Resume an existing assessment session")
     parser.add_argument("--agent", type=str, default=None, help="Directly select agent by key or number (1-9)")
     parser.add_argument("--mode", type=str, choices=["manual", "automated"], default=None, help="Execution mode")
     parser.add_argument("--autohunt", action="store_true", help="Launch agent in autonomous hunter mode")
+    parser.add_argument("--legacy-planner", action="store_true",
+                        help="Use the legacy rigid step-by-step planner instead of the default "
+                             "free-reasoning copilot (assistant mode). Same safety gates either way.")
     parser.add_argument("--target", type=str, default=None, help="Directly specify target identifier")
     parser.add_argument("--authorize-active", action="store_true",
                          help="Authorize active testing (simulated exploit validations, active probes)")
@@ -292,7 +330,7 @@ def main():
             # instead of agent.run_autonomous_default(), silently discarding the rest of
             # that session's autonomous evidence-driven assessment.
             if resumed_mode == "automated" and hasattr(agent, "run_autonomous_default"):
-                agent.run_autonomous_default()
+                _launch_autonomous(agent, legacy_planner=args.legacy_planner)
             else:
                 agent.run()
             return
@@ -362,8 +400,9 @@ def main():
 
     print(f"[+] Orchestrator handing complete control to {agent.agent_name}...\n")
     if mode == "automated" and hasattr(agent, "run_autonomous_default"):
-        print("[*] Launching in Autonomous Hunter Loop...")
-        agent.run_autonomous_default()
+        print("[*] Launching in Autonomous Hunter Loop"
+              f"{' (legacy planner)' if args.legacy_planner else ' (free-reasoning copilot)'}...")
+        _launch_autonomous(agent, legacy_planner=args.legacy_planner)
     else:
         agent.run()
 

@@ -223,7 +223,7 @@ def _confirmed_vuln_from_history(history: list) -> bool:
 
 
 def run_lab(lab_url: str, lab_name: str = "", max_steps: int = 25, verbose: bool = True,
-            manual_payload: bool = False, sweep: bool = False) -> dict:
+            manual_payload: bool = False, sweep: bool = False, legacy_planner: bool = False) -> dict:
     """
     Run ONE lab autonomously, log raw + ChatML trajectory, return a compact
     summary. Importable so a batch runner can loop over many labs in ONE process
@@ -286,13 +286,44 @@ def run_lab(lab_url: str, lab_name: str = "", max_steps: int = 25, verbose: bool
     agent = BugBountyAgent(scope=scope, mode="automated", session_manager=session_mgr)
     registry = agent.get_action_registry()
 
-    result = agent.run_autonomous(
-        registry=registry,
-        completion_criteria=agent.get_completion_criteria(),
-        max_steps=max_steps,
-        manual_payload=manual_payload,
-        sweep=sweep,
-    )
+    if legacy_planner:
+        # Legacy rigid single-JSON planner (kept for old harnesses / comparison).
+        result = agent.run_autonomous(
+            registry=registry,
+            completion_criteria=agent.get_completion_criteria(),
+            max_steps=max_steps,
+            manual_payload=manual_payload,
+            sweep=sweep,
+        )
+    else:
+        # DEFAULT (2026-12-06 pivot): free-reasoning human-in-the-loop copilot.
+        # Same gated executor, blind scrub, and confirmation rigor; the model
+        # reasons freely and pulls knowledge on demand. Interactive operator chat
+        # when attended; autonomous (pause-on-idle) when headless.
+        import sys as _sys
+        from core.assistant_loop import AssistantLoop
+        from core.chat_assistant import ChatAssistant
+        try:
+            from core.technique_advisor import get_technique_advisor
+            _advisor = get_technique_advisor()
+        except Exception:
+            _advisor = None
+
+        def _tty_operator_io(prompt_text: str):
+            if not _sys.stdin.isatty():
+                return None
+            try:
+                print(f"\n[COPILOT PAUSE] {prompt_text}")
+                return input("operator> ")
+            except (EOFError, KeyboardInterrupt):
+                return "stop"
+
+        loop = AssistantLoop(
+            agent=agent, registry=registry, chat_assistant=ChatAssistant(role="planner"),
+            advisor=_advisor, max_steps=max_steps,
+            operator_io=_tty_operator_io if _sys.stdin.isatty() else None,
+        )
+        result = loop.run(lab_url)
 
     history = session_mgr.state.get("autonomous_execution_history", [])
 
@@ -337,6 +368,10 @@ def main():
     parser.add_argument("lab_url", help="The lab's own unique instance URL from PortSwigger.")
     parser.add_argument("--name", default="", help="Human-readable lab name/title for logging.")
     parser.add_argument("--max-steps", type=int, default=25, help="Max autonomous steps (default 25).")
+    parser.add_argument("--legacy-planner", action="store_true",
+                        help="Use the legacy rigid single-JSON step-by-step planner instead of the "
+                             "default free-reasoning copilot (assistant mode). For old harnesses / A-B "
+                             "comparison; the safety gates are identical either way.")
     parser.add_argument("--blind", action="store_true",
                         help="Strip PortSwigger lab identifiers (title, banner, solution link) "
                              "from what the agent sees, so it must find the bug from the real app "
@@ -364,7 +399,7 @@ def main():
     if args.sweep and max_steps == 25:  # user didn't override --max-steps
         max_steps = 80
     run_lab(args.lab_url, args.name, max_steps, verbose=True, manual_payload=args.manual_payload,
-            sweep=args.sweep)
+            sweep=args.sweep, legacy_planner=args.legacy_planner)
 
 
 if __name__ == "__main__":

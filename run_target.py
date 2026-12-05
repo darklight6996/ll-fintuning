@@ -80,6 +80,10 @@ def main():
     ap.add_argument("--no-stealth", action="store_true",
                     help="Disable the stealth profile (NOT recommended for real targets).")
     ap.add_argument("--max-steps", type=int, default=40)
+    ap.add_argument("--legacy-planner", action="store_true",
+                    help="Use the legacy rigid step-by-step planner instead of the default "
+                         "free-reasoning copilot. Safety gates (scope-lock, egress, interactive "
+                         "Tier-2 approval) are identical either way.")
     args = ap.parse_args()
 
     # Hard safety interlock: never auto-approve model-written code against a real
@@ -143,11 +147,39 @@ def main():
     agent = BugBountyAgent(scope=scope, mode="automated", session_manager=session_mgr)
     registry = agent.get_action_registry()
 
-    result = agent.run_autonomous(
-        registry=registry,
-        completion_criteria=agent.get_completion_criteria(),
-        max_steps=args.max_steps,
-    )
+    if args.legacy_planner:
+        result = agent.run_autonomous(
+            registry=registry,
+            completion_criteria=agent.get_completion_criteria(),
+            max_steps=args.max_steps,
+        )
+    else:
+        # DEFAULT (2026-12-06 pivot): free-reasoning copilot. On a REAL target the
+        # gated executor still demands interactive Tier-2 [y/N] approval and the
+        # scope-lock holds; operator chat is interactive (attended run).
+        import sys as _sys
+        from core.assistant_loop import AssistantLoop
+        from core.chat_assistant import ChatAssistant
+        try:
+            from core.technique_advisor import get_technique_advisor
+            _advisor = get_technique_advisor()
+        except Exception:
+            _advisor = None
+
+        def _op_io(prompt_text: str):
+            if not _sys.stdin.isatty():
+                return None
+            try:
+                print(f"\n[COPILOT PAUSE] {prompt_text}")
+                return input("operator> ")
+            except (EOFError, KeyboardInterrupt):
+                return "stop"
+
+        loop = AssistantLoop(agent=agent, registry=registry,
+                             chat_assistant=ChatAssistant(role="planner"), advisor=_advisor,
+                             max_steps=args.max_steps,
+                             operator_io=_op_io if _sys.stdin.isatty() else None)
+        result = loop.run(args.target)
 
     history = session_mgr.state.get("autonomous_execution_history", [])
     print("\n" + "=" * 74)

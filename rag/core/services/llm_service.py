@@ -275,7 +275,17 @@ class LLMService:
                 with urllib.request.urlopen(req, timeout=self._openrouter_timeout) as resp:
                     obj = _json.loads(resp.read().decode("utf-8"))
                 choices = obj.get("choices") or []
-                content = (choices[0].get("message", {}).get("content") or "") if choices else ""
+                msg = (choices[0].get("message", {}) if choices else {}) or {}
+                content = msg.get("content") or ""
+                # ASSISTANT-MODE (2026-12-06): do NOT silently drop the model's
+                # reasoning. Expose message.reasoning / reasoning_content / thinking
+                # on the service (self.last_reasoning) so the free-reasoning copilot
+                # loop can see it -- and, when content is EMPTY but the model
+                # reasoned, return the reasoning so the turn is not lost.
+                self.last_reasoning = (msg.get("reasoning") or msg.get("reasoning_content")
+                                       or msg.get("thinking") or "") or None
+                if not content.strip() and self.last_reasoning:
+                    return self.last_reasoning.strip()
                 return content.strip()
             except urllib.error.HTTPError as exc:
                 if exc.code in _RETRYABLE and attempt < max_retries:
@@ -332,12 +342,22 @@ class LLMService:
         try:
             with urllib.request.urlopen(req, timeout=self._ollama_timeout) as resp:
                 obj = _json.loads(resp.read().decode("utf-8"))
-            content = ((obj.get("message") or {}).get("content") or "")
-            # Strip any <think>..</think> that leaks into content so the planner's
-            # JSON extractor sees clean text (newer Ollama also returns thinking in a
-            # separate message.thinking field, which we intentionally ignore here).
+            msg = obj.get("message") or {}
+            content = msg.get("content") or ""
+            # ASSISTANT-MODE (2026-12-06): capture the model's reasoning instead of
+            # discarding it -- message.thinking (newer Ollama) AND any inline
+            # <think>..</think> -- exposed via self.last_reasoning. Content is still
+            # stripped of <think> so the planner's JSON extractor sees clean text;
+            # if content is EMPTY but the model reasoned, return the reasoning.
             import re as _re
+            self.last_reasoning = (msg.get("thinking") or msg.get("reasoning")
+                                   or msg.get("reasoning_content") or "") or None
+            _inline = _re.search(r"<think>(.*?)</think>", content, flags=_re.DOTALL)
+            if _inline and not self.last_reasoning:
+                self.last_reasoning = _inline.group(1).strip() or None
             content = _re.sub(r"<think>.*?</think>", "", content, flags=_re.DOTALL).strip()
+            if not content and self.last_reasoning:
+                return self.last_reasoning
             return content
         except Exception as exc:
             # Surface the real reason (connection refused = Ollama unreachable /
