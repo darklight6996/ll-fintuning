@@ -263,7 +263,9 @@ class AssistantLoop:
 
     def __init__(self, agent, registry, chat_assistant, advisor=None,
                  max_steps: int = 25, operator_io: Optional[Callable[[str], Optional[str]]] = None,
-                 start_mode: str = "manual"):
+                 start_mode: str = "manual", evidence_store: Any = None,
+                 event_emitter: Optional[Callable[..., Any]] = None,
+                 stop_check: Optional[Callable[[], bool]] = None):
         self.agent = agent
         self.registry = registry
         self.chat = chat_assistant
@@ -281,6 +283,14 @@ class AssistantLoop:
         self.mode = "autonomous" if (operator_io is None and start_mode == "manual") else start_mode
         self.focus: Optional[str] = None          # endpoint/param the operator pinned
         self.hunt_class: Optional[str] = None      # vuln class the autonomous loop focuses on
+        # GUI remediation: write findings LIVE to the shared EvidenceStore + emit
+        # events so the cockpit's findings panel/export update mid-hunt (BUG 3);
+        # stop_check lets STOP NOW exit the loop cleanly at the top of each turn
+        # (BUG 1); the turn counter tags live traffic (BUG 5).
+        self._evidence = evidence_store
+        self._event = event_emitter or (lambda *a, **k: None)
+        self._stop_check = stop_check or (lambda: False)
+        self._turn = 0
 
     # -- knowledge (on demand) --------------------------------------------
 
@@ -380,10 +390,32 @@ class AssistantLoop:
 
     # -- findings ---------------------------------------------------------
 
+    def _store_finding(self, *, strength: str, vuln_class: str, title: str, severity: str,
+                       evidence: str, repro: Any = None, affected: str = "",
+                       runbook: Optional[Dict[str, Any]] = None) -> None:
+        """BUG 3: write the finding to the shared EvidenceStore AND emit a live
+        'finding' event, so the cockpit panel + export update mid-hunt."""
+        reps = repro if isinstance(repro, list) else ([str(repro)] if repro else [])
+        self._event("finding", strength=strength, vuln_class=vuln_class, title=title,
+                    severity=severity, evidence=str(evidence)[:1000], repro=reps, runbook=runbook)
+        if self._evidence is None:
+            return
+        try:
+            from core.investigation import Finding
+            sev = severity if severity in ("info", "low", "medium", "high", "critical") else "medium"
+            f = Finding(hypothesis_id="gui-assistant", observation_ids=[], validation_ids=[],
+                        title=title or vuln_class or "finding", description=title or "",
+                        severity=sev, affected_target=affected or (self.focus or ""),
+                        evidence_summary=str(evidence)[:2000], reproducible_steps=reps, strength=strength)
+            self._evidence.findings[f.finding_id] = f
+        except Exception:
+            pass
+
     def _record_finding(self, payload: Dict[str, Any]) -> str:
         vuln_class = str(payload.get("vuln_class") or "")
         evidence = str(payload.get("evidence") or "")
         summary = str(payload.get("summary") or f"{vuln_class} finding")
+        repro = payload.get("curl") or payload.get("repro")
         # The model's claim is scrutinised exactly like a self_script's (model-authored):
         # a bare status/length differential is a LEAD; concrete content / engine verdict is PROVEN.
         source = str(payload.get("source") or "self_script")
@@ -393,11 +425,16 @@ class AssistantLoop:
             strength, why = self.agent._confirmation_strength(source, sig)
         except Exception:
             strength, why = "lead", "confirmation check unavailable"
+        sev = str(payload.get("severity") or "medium")
         if strength == "proven":
             self._proven += 1
+            self._store_finding(strength="proven", vuln_class=vuln_class, title=summary, severity=sev,
+                                evidence=evidence, repro=repro, affected=str(payload.get("affected_target") or ""))
             return (f"[FINDING RECORDED -- PROVEN] {vuln_class}: {summary}\n"
-                    f"  evidence: {evidence[:300]}\n  repro: {payload.get('curl') or payload.get('repro') or '(none given)'}")
+                    f"  evidence: {evidence[:300]}\n  repro: {repro or '(none given)'}")
         self._leads += 1
+        self._store_finding(strength="lead", vuln_class=vuln_class, title=summary, severity=sev,
+                            evidence=evidence, repro=repro)
         return (f"[finding kept as LEAD, not proven: {why}] {vuln_class}: {summary}. "
                 f"Capture concrete corroborating content (extracted data / reflected marker / error "
                 f"signature / OOB interaction) or use record_unproven with manual steps.")
@@ -421,6 +458,8 @@ class AssistantLoop:
             "operator_confirmed": False,
         }
         self._unproven.append(item)
+        self._event("finding", strength="identified-unproven", vuln_class=item["vuln_class"],
+                    title=item["summary"], severity="info", evidence=item["limitation"], runbook=runbook)
         idx = len(self._unproven)
         lines = [f"[IDENTIFIED-UNPROVEN #{idx} -- follow these steps to confirm] "
                  f"{item['vuln_class']}: {item['summary']}",
@@ -457,6 +496,10 @@ class AssistantLoop:
             target = items[-1]      # most recent open runbook
         target["operator_confirmed"] = True
         self._proven += 1
+        self._store_finding(strength="proven", vuln_class=target["vuln_class"],
+                            title=target["summary"], severity="high",
+                            evidence="operator-confirmed via the exploitation runbook",
+                            runbook=target.get("runbook"))
         return (f"[OPERATOR-CONFIRMED -> PROVEN] {target['vuln_class']}: {target['summary']} "
                 f"(verified by the operator via the runbook).")
 
@@ -594,7 +637,18 @@ class AssistantLoop:
         status = "exhausted"
         self._transcript.append(f"TARGET: {target} | start mode: {self.mode}")
         while steps < self.max_steps:
+            # BUG 1: STOP NOW exits cleanly at the top of every turn (manual OR
+            # autonomous), before another LLM call or tool run is started.
+            if self._stop_check():
+                status = "stopped"
+                break
             steps += 1
+            self._turn = steps
+            # BUG 5: tag the proxy's recorded traffic with the current turn.
+            try:
+                self.agent.executor.current_turn_id = str(steps)
+            except Exception:
+                pass
             if self.mode == "manual":
                 # MANUAL: the operator drives step by step.
                 reply = self._ask_operator(
@@ -605,6 +659,9 @@ class AssistantLoop:
                     self.mode = "autonomous"
                     steps -= 1
                     continue
+                if self._stop_check():     # a /api/stop sentinel may have unblocked the queue
+                    status = "stopped"
+                    break
                 tok = self._dispatch_command(parse_operator_command(reply), target)
                 if tok == "stop":
                     status = "operator_stopped"

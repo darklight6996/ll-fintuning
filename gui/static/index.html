@@ -82,8 +82,9 @@
     <div class="bg-slate-900 rounded-xl p-3 text-sm">
       <div class="font-bold">Tool palette</div>
       <div class="flex flex-wrap gap-1 mt-1">
-        <template x-for="t in engines" :key="t">
-          <button @click="runTool(t)" class="bg-slate-800 hover:bg-indigo-700 rounded px-2 py-1 text-[11px] mono" x-text="t"></button>
+        <template x-for="t in engines" :key="t.action_id">
+          <button @click="runTool(t)" class="bg-slate-800 hover:bg-indigo-700 rounded px-2 py-1 text-[11px] mono"
+                  :title="(t.required||[]).join(', ')" x-text="t.action_id"></button>
         </template>
       </div>
     </div>
@@ -92,7 +93,7 @@
       <div class="font-bold">Test My Payload</div>
       <select x-model="payloadTool" class="w-full bg-slate-800 rounded p-1 text-xs mono">
         <option value="raw_http">raw HTTP (byte-exact)</option>
-        <template x-for="t in engines" :key="t"><option :value="t" x-text="t"></option></template>
+        <template x-for="t in engines" :key="t.action_id"><option :value="t.action_id" x-text="t.action_id"></option></template>
       </select>
       <textarea x-model="payloadText" placeholder="paste raw HTTP request or payload" class="w-full h-24 bg-slate-800 rounded p-1 mono text-xs"></textarea>
       <div class="flex gap-1">
@@ -187,10 +188,13 @@ function cockpit(){return{
   init(){ this.ws(); fetch('/api/config').then(r=>r.json()).then(c=>{this.keyMasked=c.openrouter_key_masked}); this.refreshVars(); this.preflight(); this.loadTools(); this.loadSessions(); },
   preflight(){ fetch('/api/preflight').then(r=>r.json()).then(p=>this.pills=p); },
   loadTools(){ fetch('/api/tools').then(r=>r.json()).then(d=>this.engines=d.engines||[]); },
-  runTool(t){ this.stream.push({seq:Date.now(),type:'operator',text:'/run '+t}); fetch('/api/run_tool',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tool:t,params:{}})}); },
-  firePayload(){ let b=(this.payloadTool=='raw_http')?{raw:this.payloadText,target:this.target}:{tool:this.payloadTool,params:{payload:this.payloadText},target:this.target};
-    fetch('/api/test_payload',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}).then(r=>r.json()).then(res=>this.stream.push({seq:Date.now(),type:'content',text:'[test-my-payload '+this.payloadTool+'] '+(res.status||'')})); },
-  sendToPayload(t){ this.payloadTool='raw_http'; fetch('/api/replay',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({entry:t})}); this.payloadText='(replaying '+t.method+' '+t.url+' — edit above and Fire to modify)'; },
+  runTool(t){ let p={}; (t.required||[]).forEach(f=>{ if(f!=='target'){ let v=prompt(t.action_id+' requires "'+f+'":'); if(v!==null&&v!=='') p[f]=v; } });
+    this.stream.push({seq:Date.now(),type:'operator',text:'/run '+t.action_id}); fetch('/api/run_tool',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tool:t.action_id,params:p})}); },
+  firePayload(){ let b;
+    if(this.payloadTool=='raw_http'){ b={raw:this.payloadText,target:this.target}; }
+    else { let params={}; try{ params=JSON.parse(this.payloadText); }catch(e){ alert('For a typed engine, enter the params as JSON (raw_http takes a raw request).'); return; } b={tool:this.payloadTool,params:params,target:this.target}; }
+    fetch('/api/test_payload',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}).then(r=>r.json()).then(res=>this.stream.push({seq:Date.now(),type:'content',text:'[test-my-payload '+this.payloadTool+'] '+(res.status||res.error||'')})); },
+  sendToPayload(t){ this.payloadTool='raw_http'; fetch('/api/traffic/'+t.seq).then(r=>r.json()).then(d=>{ this.payloadText=d.raw||('# no stored body for seq '+t.seq); }); },
   refreshFindings(){ fetch('/api/findings').then(r=>r.json()).then(f=>this.findings=f); },
   exportReport(fmt){ fetch('/api/export').then(r=>r.json()).then(o=>{ let data=(fmt=='md')?o.markdown:JSON.stringify(o.json,null,2); let blob=new Blob([data],{type:'text/plain'}); let a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='report.'+(fmt=='md'?'md':'json'); a.click(); }); },
   loadSessions(){ fetch('/api/sessions').then(r=>r.json()).then(d=>this.sessions=d.sessions||[]); },
@@ -200,8 +204,10 @@ function cockpit(){return{
     s.onmessage=(m)=>{let e=JSON.parse(m.data); this.onEvent(e);};
     s.onclose=()=>setTimeout(()=>this.ws(),1500); },
   onEvent(e){
-    if(e.type=='egress'){ this.egress=e.stats||{}; if(e.traffic) this.traffic=e.traffic; return; }
-    if(e.type=='traffic'){ this.traffic.push(e); return; }
+    if(e.type=='egress'){ this.egress=e.stats||{}; if(e.traffic) this.traffic=e.traffic; return; } // accumulated list (authoritative)
+    if(e.type=='traffic'){ return; }  // shown via the accumulated egress list -- do not double-push
+    if(e.type=='usage'){ if(e.cost) this.spend+=(parseFloat(e.cost)||0); return; }
+    if(e.type=='finding'){ this.refreshFindings(); }
     if(e.type=='approval_request'){ this.approval=e; this.approvalArgv=JSON.stringify(e.request.argv_or_code,null,1); return; }
     if(e.type=='approval_resolved'){ if(this.approval&&this.approval.req_id==e.req_id) this.approval=null; }
     if(e.type=='degraded_banner'){ this.degraded=true; }

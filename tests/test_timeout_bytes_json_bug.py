@@ -37,6 +37,29 @@ class _DummyParams(BaseModel):
     pass
 
 
+class _FakePopen:
+    """Mock for subprocess.Popen (the executor now uses a killable Popen instead of
+    subprocess.run). communicate(timeout=) can raise TimeoutExpired; after kill()
+    the buffered partial output is returned -- as bytes, to exercise the decode."""
+    def __init__(self, *a, rc=0, out="", err="", raise_timeout=False,
+                 timeout_out=b"", timeout_err=b"", **k):
+        self.returncode = rc
+        self.pid = 4242
+        self._out, self._err = out, err
+        self._raise_timeout = raise_timeout
+        self._to, self._te = timeout_out, timeout_err
+        self._killed = False
+    def communicate(self, timeout=None):
+        if self._raise_timeout and not self._killed:
+            raise subprocess.TimeoutExpired(cmd="x", timeout=timeout or 1,
+                                            output=self._to, stderr=self._te)
+        if self._killed:
+            return (self._to, self._te)       # buffered partial after kill
+        return (self._out, self._err)
+    def kill(self):
+        self._killed = True
+
+
 def _make_registry_and_scope():
     scope = Scope(
         target="local",
@@ -73,24 +96,13 @@ def test_timeout_with_bytes_stdout_does_not_crash_and_is_json_serializable(monke
     # Simulate the real-world condition: subprocess.run(..., text=True) raises
     # TimeoutExpired whose .stdout/.stderr are raw bytes (as CPython can actually
     # produce), rather than relying on timing to reproduce it reliably.
-    real_run = subprocess.run
-
-    def _fake_run(*args, **kwargs):
-        raise subprocess.TimeoutExpired(
-            cmd=args[0] if args else kwargs.get("args"),
-            timeout=kwargs.get("timeout", 1),
-            output=b"partial output before timeout \xff\xfe",
-            stderr=b"partial stderr \xff",
-        )
-
-    monkeypatch.setattr(subprocess, "run", _fake_run)
-    try:
-        result = executor.execute_action(
-            proposal=proposal, registry=registry, scope=scope,
-            execution_history=[], mode="automated",
-        )
-    finally:
-        monkeypatch.setattr(subprocess, "run", real_run)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: _FakePopen(
+        raise_timeout=True, timeout_out=b"partial output before timeout \xff\xfe",
+        timeout_err=b"partial stderr \xff"))
+    result = executor.execute_action(
+        proposal=proposal, registry=registry, scope=scope,
+        execution_history=[], mode="automated",
+    )
 
     assert result["status"] == "timeout"
     cmd_result = result["results"][0]
@@ -147,21 +159,6 @@ def test_find_exit_code_1_from_permission_denied_is_not_treated_as_failure(monke
         parameters={}, rationale="slow_probe",
     )
 
-    class _FakeCompletedProcess:
-        def __init__(self, returncode, stdout, stderr):
-            self.returncode = returncode
-            self.stdout = stdout
-            self.stderr = stderr
-
-    real_run = subprocess.run
-
-    def _fake_run_exit_1(*args, **kwargs):
-        return _FakeCompletedProcess(
-            returncode=1,
-            stdout="/root/binfile\n",
-            stderr="find: '/root': Permission denied\n",
-        )
-
     # Patch the registry's builder to emit an actual `find` argv so the
     # os.path.basename(argv[0]) == "find" check in command_executor.py fires.
     registry2 = ActionRegistry(agent_name="test")
@@ -181,14 +178,12 @@ def test_find_exit_code_1_from_permission_denied_is_not_treated_as_failure(monke
         parameters={}, rationale="find_probe",
     )
 
-    monkeypatch.setattr(subprocess, "run", _fake_run_exit_1)
-    try:
-        result = executor.execute_action(
-            proposal=proposal2, registry=registry2, scope=scope,
-            execution_history=[], mode="automated",
-        )
-    finally:
-        monkeypatch.setattr(subprocess, "run", real_run)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: _FakePopen(
+        rc=1, out="/root/binfile\n", err="find: '/root': Permission denied\n"))
+    result = executor.execute_action(
+        proposal=proposal2, registry=registry2, scope=scope,
+        execution_history=[], mode="automated",
+    )
 
     assert result["status"] == "success"
     assert result["results"][0]["returncode"] == 1
@@ -219,24 +214,12 @@ def test_find_exit_code_2_is_still_treated_as_failure(monkeypatch):
     )
     executor = CommandExecutor(read_only=False)
 
-    class _FakeCompletedProcess:
-        def __init__(self, returncode, stdout, stderr):
-            self.returncode = returncode
-            self.stdout = stdout
-            self.stderr = stderr
-
-    real_run = subprocess.run
-    monkeypatch.setattr(
-        subprocess, "run",
-        lambda *a, **k: _FakeCompletedProcess(2, "", "find: bad option"),
+    monkeypatch.setattr(subprocess, "Popen",
+                        lambda *a, **k: _FakePopen(rc=2, out="", err="find: bad option"))
+    result = executor.execute_action(
+        proposal=proposal, registry=registry, scope=scope,
+        execution_history=[], mode="automated",
     )
-    try:
-        result = executor.execute_action(
-            proposal=proposal, registry=registry, scope=scope,
-            execution_history=[], mode="automated",
-        )
-    finally:
-        monkeypatch.setattr(subprocess, "run", real_run)
 
     assert result["status"] == "failed"
 
@@ -265,23 +248,10 @@ def test_non_find_command_exit_code_1_is_still_treated_as_failure(monkeypatch):
     )
     executor = CommandExecutor(read_only=False)
 
-    class _FakeCompletedProcess:
-        def __init__(self, returncode, stdout, stderr):
-            self.returncode = returncode
-            self.stdout = stdout
-            self.stderr = stderr
-
-    real_run = subprocess.run
-    monkeypatch.setattr(
-        subprocess, "run",
-        lambda *a, **k: _FakeCompletedProcess(1, "", ""),
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: _FakePopen(rc=1, out="", err=""))
+    result = executor.execute_action(
+        proposal=proposal, registry=registry, scope=scope,
+        execution_history=[], mode="automated",
     )
-    try:
-        result = executor.execute_action(
-            proposal=proposal, registry=registry, scope=scope,
-            execution_history=[], mode="automated",
-        )
-    finally:
-        monkeypatch.setattr(subprocess, "run", real_run)
 
     assert result["status"] == "failed"

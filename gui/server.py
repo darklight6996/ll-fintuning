@@ -27,6 +27,21 @@ from typing import Any, Dict, Optional
 
 _STATIC = Path(__file__).resolve().parent / "static"
 
+
+def build_scope(target: str, engagement: str):
+    """Build the scope-locked Scope for a GUI hunt. BUG 8b: a REAL engagement
+    defaults stealth=True + allow_scanners=False (matching run_target.py); a LAB may
+    run loud (fake data). Shared by start() and resume() so both stay consistent."""
+    from core.scope import Scope
+    from urllib.parse import urlparse
+    lab = (engagement or "lab") == "lab"
+    host = urlparse(target if "://" in target else "https://" + target).hostname or target
+    return Scope(target=target, in_scope=[host], active_testing_allowed=True,
+                 active_network_allowed=True, single_host_only=True,
+                 engagement_kind=("lab" if lab else "real"),
+                 stealth=(False if lab else True), allow_scanners=(True if lab else False),
+                 authorization_ref=f"GUI:{host}")
+
 try:
     from fastapi import FastAPI, WebSocket, WebSocketDisconnect
     from fastapi.responses import HTMLResponse, JSONResponse
@@ -50,6 +65,29 @@ class _Cockpit:
             "engagement": "lab", "max_steps": 25, "start_mode": "manual",
             "rate_limit_policy": "pause",
         }
+        self._load_persisted_key()      # BUG 6: survive a restart
+
+    def _load_persisted_key(self) -> None:
+        """Load the OpenRouter key from keyring, else the git-ignored gui/.env, into
+        the environment on startup -- so a FastAPI restart doesn't lose it. Never logged."""
+        if os.environ.get("OPENROUTER_API_KEY"):
+            return
+        try:
+            import keyring  # type: ignore
+            k = keyring.get_password("ll-fintuning-gui", "OPENROUTER_API_KEY")
+            if k:
+                os.environ["OPENROUTER_API_KEY"] = k
+                return
+        except Exception:
+            pass
+        env_path = _STATIC.parent / ".env"
+        try:
+            if env_path.exists():
+                for line in env_path.read_text(encoding="utf-8").splitlines():
+                    if line.startswith("OPENROUTER_API_KEY=") and "=" in line:
+                        os.environ.setdefault("OPENROUTER_API_KEY", line.split("=", 1)[1].strip())
+        except Exception:
+            pass
 
     def set_config(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
         # The API key is applied to the environment, NEVER stored in config / logged.
@@ -64,6 +102,13 @@ class _Cockpit:
             os.environ["OPENROUTER_MODEL"] = str(self.config["model"])
         elif self.config.get("backend") == "ollama" and self.config.get("ollama_model"):
             os.environ["OLLAMA_MODEL"] = str(self.config["ollama_model"])
+        # BUG 6: invalidate the cached LLMService so the new provider/model/key takes
+        # effect on the next Start instead of reusing the first run's cached model.
+        try:
+            from core.services.llm_service import reset_llm_service
+            reset_llm_service()
+        except Exception:
+            pass
         return self.masked_config()
 
     @staticmethod
@@ -100,47 +145,66 @@ class _Cockpit:
         except Exception:
             advisor = None
 
-        lab = self.config.get("engagement", "lab") == "lab"
-        from urllib.parse import urlparse
-        host = urlparse(target if "://" in target else "https://" + target).hostname or target
-        scope = Scope(target=target, in_scope=[host], active_testing_allowed=True,
-                      active_network_allowed=True, single_host_only=True,
-                      engagement_kind=("lab" if lab else "real"),
-                      authorization_ref=f"GUI:{host}")
+        scope = build_scope(target, self.config.get("engagement", "lab"))
         evidence = EvidenceStore()
-        gs = GuiSession(evidence_store=evidence, config={"rate_limit_policy": self.config.get("rate_limit_policy", "pause")})
+        gs = GuiSession(evidence_store=evidence,
+                        config={"rate_limit_policy": self.config.get("rate_limit_policy", "pause")})
         self.session = gs
         self.agent = BugBountyAgent(scope=scope, mode="automated", session_manager=SessionManager())
         self.executor = self.agent.executor
         self.executor.approval_callback = gs.approval_callback      # IN-GUI Tier-2 modal
         self.executor.traffic_callback = gs.traffic_callback         # live traffic inspector
+        self.executor.process_callback = gs.register_process         # BUG 1: STOP NOW kills the active PID
         gs.bind(self.agent, self.agent.get_action_registry(), target=target)   # tool palette / test-my-payload
         gs.target = target
         gs.session_id = self.agent.session_mgr.active_session_name or None
 
-        # Chat that emits reasoning + content to the cockpit.
+        # Chat that emits reasoning + content + usage, and applies the 429/402
+        # policy instead of crashing the hunt (BUG 6 spend, BUG 7 policy).
         class _EmittingChat(ChatAssistant):
             def generate_raw(self, *a, **k):
-                out = super().generate_raw(*a, **k)
                 try:
-                    gs.emit_reasoning(getattr(self._get_llm_router(), "last_reasoning", None))
+                    out = super().generate_raw(*a, **k)
+                except Exception as exc:
+                    decision = gs.handle_llm_error(exc)
+                    if decision is None:
+                        raise
+                    if decision == "switch_ollama":
+                        os.environ.pop("OPENROUTER_API_KEY", None)
+                        from core.services.llm_service import reset_llm_service
+                        reset_llm_service()
+                        self._router = None        # best-effort re-resolve to Ollama next call
+                    return ""                       # pause/switch -> empty turn, loop idle-pauses
+                try:
+                    router = self._get_llm_router()
+                    gs.emit_reasoning(getattr(router, "last_reasoning", None))
+                    usage = getattr(router, "last_usage", None)
+                    if usage:
+                        gs._emit("usage", tokens=usage.get("total_tokens"), cost=usage.get("cost"),
+                                 prompt=usage.get("prompt_tokens"), completion=usage.get("completion_tokens"))
                 except Exception:
                     pass
                 gs.emit_content(out)
                 return out
 
+        _STOP_SENTINEL = "__GUI_STOP__"
+
         def _operator_io(prompt_text: str):
             gs._emit("prompt", text=prompt_text)
             try:
-                return self.cmd_queue.get(timeout=float(self.config.get("operator_timeout", 300)))
+                reply = self.cmd_queue.get(timeout=float(self.config.get("operator_timeout", 300)))
             except queue.Empty:
                 return None
+            return "/stop" if reply == _STOP_SENTINEL else reply
 
+        self._stop_sentinel = _STOP_SENTINEL
         loop = AssistantLoop(agent=self.agent, registry=self.agent.get_action_registry(),
                              chat_assistant=_EmittingChat(role="planner"), advisor=advisor,
                              max_steps=int(self.config.get("max_steps", 25)),
                              operator_io=_operator_io,
-                             start_mode=self.config.get("start_mode", "manual"))
+                             start_mode=self.config.get("start_mode", "manual"),
+                             evidence_store=evidence, event_emitter=gs._emit,
+                             stop_check=lambda: gs.stopped)
 
         def _run():
             try:
@@ -159,12 +223,16 @@ class _Cockpit:
 
     def egress_stats(self) -> Dict[str, Any]:
         px = getattr(self.executor, "_last_proxy", None) if self.executor else None
-        if px is None:
-            return {"stats": {}, "traffic": []}
-        try:
-            return {"stats": px.stats(), "traffic": px.recent_traffic(100)}
-        except Exception:
-            return {"stats": {}, "traffic": []}
+        stats = {}
+        if px is not None:
+            try:
+                stats = px.stats()
+            except Exception:
+                stats = {}
+        # BUG 5: traffic ACCUMULATES on the session across every (ephemeral) proxy,
+        # never overwritten per-action.
+        traffic = self.session.recent_traffic(300) if self.session else []
+        return {"stats": stats, "traffic": traffic}
 
 
 COCKPIT = _Cockpit()
@@ -207,6 +275,9 @@ def _build_app():
     async def api_stop():
         if COCKPIT.session is None:
             return JSONResponse({"ok": False}, status_code=409)
+        # BUG 1: unblock a manual-mode operator_io waiting on the queue, set the
+        # stop flag, and kill the active subprocess.
+        COCKPIT.cmd_queue.put(getattr(COCKPIT, "_stop_sentinel", "__GUI_STOP__"))
         return JSONResponse(COCKPIT.session.stop())
 
     @app.get("/api/variables")
@@ -227,10 +298,6 @@ def _build_app():
         return JSONResponse(COCKPIT.egress_stats())
 
     # ---- Phase 2: workbench endpoints ----
-    _ENGINES = ["recon_scan", "dalfox_scan", "nuclei_scan", "xxe_probe", "ssrf_probe",
-                "browser_exec", "race_probe", "raw_http", "http_probe", "browser_probe",
-                "self_script", "oob_client"]
-
     @app.get("/api/preflight")
     def api_preflight(live: bool = False):
         gs = COCKPIT.session
@@ -239,27 +306,61 @@ def _build_app():
 
     @app.get("/api/tools")
     def api_tools():
-        return JSONResponse({"engines": _ENGINES})
+        # BUG 4: return each registered engine WITH its real parameter schema so the
+        # frontend renders per-engine forms (bare {} fails Gate 1). Only genuine
+        # ActionDefinitions (oob_client is NOT one -> excluded).
+        reg = COCKPIT.session.registry if (COCKPIT.session and COCKPIT.session.registry) else None
+        engines = []
+        if reg is not None:
+            try:
+                for item in reg.to_prompt_schema():
+                    engines.append({"action_id": item["action_id"],
+                                    "params": item.get("parameters_schema", {}),
+                                    "required": item.get("required_params", [])})
+            except Exception:
+                pass
+        return JSONResponse({"engines": engines})
 
     @app.post("/api/run_tool")
     async def api_run_tool(body: Dict[str, Any]):
         if COCKPIT.session is None:
             return JSONResponse({"status": "error", "error": "no session"}, status_code=409)
-        return JSONResponse(COCKPIT.session.run_tool(str(body.get("tool", "")), body.get("params") or {}))
+        # BUG 2: blocking execution off the event loop so WS + the approval modal stay live.
+        res = await asyncio.to_thread(COCKPIT.session.run_tool,
+                                      str(body.get("tool", "")), body.get("params") or {})
+        return JSONResponse(res)
 
     @app.post("/api/test_payload")
     async def api_test_payload(body: Dict[str, Any]):
         if COCKPIT.session is None:
             return JSONResponse({"status": "error", "error": "no session"}, status_code=409)
-        return JSONResponse(COCKPIT.session.test_payload(
-            tool=body.get("tool"), raw=body.get("raw"), params=body.get("params") or {},
-            target=body.get("target")))
+        res = await asyncio.to_thread(
+            lambda: COCKPIT.session.test_payload(
+                tool=body.get("tool"), raw=body.get("raw"), params=body.get("params") or {},
+                target=body.get("target")))
+        return JSONResponse(res)
 
     @app.post("/api/replay")
     async def api_replay(body: Dict[str, Any]):
         if COCKPIT.session is None:
             return JSONResponse({"status": "error", "error": "no session"}, status_code=409)
-        return JSONResponse(COCKPIT.session.replay_traffic(body.get("entry") or {}, body.get("edited_raw")))
+        # BUG 5: replay by seq -> look up the FULL stored entry (headers/body), not a
+        # summary row, so the resent request is real.
+        entry = body.get("entry") or {}
+        if body.get("seq") is not None:
+            entry = COCKPIT.session.get_traffic_entry(int(body["seq"])) or entry
+        res = await asyncio.to_thread(
+            lambda: COCKPIT.session.replay_traffic(entry, body.get("edited_raw")))
+        return JSONResponse(res)
+
+    @app.get("/api/traffic/{seq}")
+    def api_traffic_entry(seq: int):
+        if COCKPIT.session is None:
+            return JSONResponse({}, status_code=409)
+        entry = COCKPIT.session.get_traffic_entry(int(seq))
+        if not entry:
+            return JSONResponse({}, status_code=404)
+        return JSONResponse({"entry": entry, "raw": COCKPIT.session.traffic_entry_to_raw(entry)})
 
     @app.get("/api/findings")
     def api_findings():
@@ -282,15 +383,33 @@ def _build_app():
 
     @app.post("/api/resume")
     async def api_resume(body: Dict[str, Any]):
+        # BUG 8a: resume must REBIND agent + registry and restore findings/evidence,
+        # else Tool Palette / Test-My-Payload fail with "no agent bound".
         from core.investigation import EvidenceStore
+        from core.scope import Scope
+        from core.session_manager import SessionManager
+        from agents.bug_bounty.agent import BugBountyAgent
         from gui.session import GuiSession
-        gs = GuiSession(evidence_store=EvidenceStore())
+        from urllib.parse import urlparse
+        evidence = EvidenceStore()
+        gs = GuiSession(evidence_store=evidence)
         try:
-            state = gs.load(str(body.get("session_id", "")))
+            state = gs.load(str(body.get("session_id", "")))   # restores findings into `evidence`
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
+        target = gs.target or ""
+        if target:
+            scope = build_scope(target, gs.config.get("engagement", "lab"))
+            agent = BugBountyAgent(scope=scope, mode="automated", session_manager=SessionManager())
+            agent.executor.approval_callback = gs.approval_callback
+            agent.executor.traffic_callback = gs.traffic_callback
+            agent.executor.process_callback = gs.register_process
+            gs.bind(agent, agent.get_action_registry(), target=target)
+            COCKPIT.agent = agent
+            COCKPIT.executor = agent.executor
         COCKPIT.session = gs
-        return JSONResponse({"ok": True, "state": {k: v for k, v in state.items() if k != "events"}})
+        return JSONResponse({"ok": True, "state": {k: v for k, v in state.items() if k != "events"},
+                             "rebound": bool(target)})
 
     @app.websocket("/ws")
     async def ws(sock: WebSocket):

@@ -132,6 +132,12 @@ class CommandExecutor:
         self.traffic_callback = None
         self.current_turn_id = None
         self._last_proxy = None
+        # GUI Phase 1 remediation (BUG 1): a registered-Popen handle so STOP NOW can
+        # terminate the active subprocess immediately. process_callback(proc|None) is
+        # invoked when a subprocess starts/ends so the host can kill it; _active_proc
+        # is the current Popen (or None).
+        self.process_callback = None
+        self._active_proc = None
         self._stealth_ctl = None  # lazily built from scope on first execute_action()
         # Blast-radius accounting (BUILD SPEC v1 workstream B, Part 2): cumulative
         # count of subprocess commands this executor instance has run, enforced
@@ -964,54 +970,67 @@ class CommandExecutor:
         try:
             for argv in argv_list:
                 t0 = time.time()
+                # Blast-radius: proxy enforces br_timeout_cap per HTTP request;
+                # subprocess timeout bounds the overall action.
+                _timeout = defn.timeout_seconds if proxy is not None else min(defn.timeout_seconds, br_timeout_cap)
+                # BUG 1 (STOP NOW): run as a REGISTERED Popen (not blocking
+                # subprocess.run) so the host can kill the active PID immediately.
+                _pcb = getattr(self, "process_callback", None)
+                proc = None
                 try:
-                    proc = subprocess.run(
-                        argv,
-                        shell=False,
-                        env=sub_env,
-                        capture_output=True,
-                        text=True,
-                        errors="replace",
-                        # Blast-radius: proxy enforces br_timeout_cap per HTTP request;
-                        # subprocess timeout bounds the overall action.
-                        timeout=defn.timeout_seconds if proxy is not None else min(defn.timeout_seconds, br_timeout_cap),
+                    proc = subprocess.Popen(
+                        argv, shell=False, env=sub_env,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
                     )
+                    self._active_proc = proc
+                    if _pcb:
+                        try:
+                            _pcb(proc)
+                        except Exception:
+                            pass
+                    def _as_str(v):
+                        # Partial output on a killed/timed-out child can be bytes even
+                        # under text=True -- decode so the result stays JSON-serializable.
+                        return v.decode("utf-8", "replace") if isinstance(v, (bytes, bytearray)) else (v or "")
+                    try:
+                        out, err = proc.communicate(timeout=_timeout)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()                       # also how STOP NOW terminates it
+                        try:
+                            out, err = proc.communicate(timeout=5)
+                        except Exception:
+                            out, err = "", ""
+                        duration = time.time() - t0
+                        cmd_results.append({
+                            "argv": argv, "stdout": _as_str(out),
+                            "stderr": f"Command timed out after {_timeout}s",
+                            "returncode": -1, "duration_seconds": duration,
+                        })
+                        overall_status = "timeout"
+                        break
                     duration = time.time() - t0
                     cmd_results.append({
-                        "argv": argv,
-                        "stdout": proc.stdout,
-                        "stderr": proc.stderr,
-                        "returncode": proc.returncode,
-                        "duration_seconds": duration,
+                        "argv": argv, "stdout": _as_str(out), "stderr": _as_str(err),
+                        "returncode": proc.returncode, "duration_seconds": duration,
                     })
                     is_find = bool(argv) and os.path.basename(argv[0]) == "find"
                     if proc.returncode != 0 and not (is_find and proc.returncode == 1):
                         overall_status = "failed"
-                except subprocess.TimeoutExpired as te:
-                    duration = time.time() - t0
-                    partial_stdout = te.stdout
-                    if isinstance(partial_stdout, bytes):
-                        partial_stdout = partial_stdout.decode("utf-8", errors="replace")
-                    cmd_results.append({
-                        "argv": argv,
-                        "stdout": partial_stdout or "",
-                        "stderr": f"Command timed out after {defn.timeout_seconds}s",
-                        "returncode": -1,
-                        "duration_seconds": duration,
-                    })
-                    overall_status = "timeout"
-                    break
                 except Exception as run_err:
                     duration = time.time() - t0
                     cmd_results.append({
-                        "argv": argv,
-                        "stdout": "",
-                        "stderr": str(run_err),
-                        "returncode": -1,
-                        "duration_seconds": duration,
+                        "argv": argv, "stdout": "", "stderr": str(run_err),
+                        "returncode": -1, "duration_seconds": duration,
                     })
                     overall_status = "error"
                     break
+                finally:
+                    self._active_proc = None
+                    if _pcb:
+                        try:
+                            _pcb(None)
+                        except Exception:
+                            pass
         finally:
             egress_stats = None
             if proxy is not None:

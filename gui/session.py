@@ -53,6 +53,9 @@ class GuiSession:
         self.agent = None          # bound in start() / bind(); gives executor + registry
         self.registry = None
         self._unproven_items: List[Dict[str, Any]] = []   # identified-unproven (+ runbook)
+        # BUG 5: accumulate FULL traffic entries across actions (keyed by seq) so
+        # the inspector never wipes history and Replay can resend the real bytes.
+        self._traffic: Deque[Dict[str, Any]] = collections.deque(maxlen=int(self.config.get("traffic_ring", 2000)))
 
     # -- event stream -----------------------------------------------------
 
@@ -117,10 +120,23 @@ class GuiSession:
     # -- live traffic -----------------------------------------------------
 
     def traffic_callback(self, entry: Dict[str, Any]) -> None:
-        """Forwarded into each EgressProxy; re-emit a turn-tagged summary (full
-        headers/body stay in the proxy ring buffer, fetched on expand)."""
+        """Forwarded into each (ephemeral, per-action) EgressProxy. Accumulate the
+        FULL entry here (keyed by seq) so history survives across actions, and
+        re-emit a turn-tagged summary for the live table."""
+        self._traffic.append(dict(entry))
         self._emit("traffic", **{k: entry.get(k) for k in
                                  ("seq", "turn_id", "kind", "method", "url", "host", "port", "status")})
+
+    def recent_traffic(self, limit: int = 300) -> List[Dict[str, Any]]:
+        return [{k: e.get(k) for k in ("seq", "turn_id", "kind", "method", "url", "host", "port", "status")}
+                for e in list(self._traffic)[-int(limit):]]
+
+    def get_traffic_entry(self, seq: int) -> Optional[Dict[str, Any]]:
+        """The FULL entry (headers/body) for Replay/Edit."""
+        for e in reversed(self._traffic):
+            if int(e.get("seq", -1)) == int(seq):
+                return e
+        return None
 
     # -- STOP NOW ---------------------------------------------------------
 
@@ -199,6 +215,15 @@ class GuiSession:
             return "switch_ollama"
         self._emit("rate_limit_pause", reason=f"HTTP {http_code}: paused -- operator decision needed")
         return "pause"
+
+    def handle_llm_error(self, exc: Any) -> Optional[str]:
+        """BUG 7: classify an LLM-call exception. A 429 (rate limit) or 402
+        (payment) applies the operator's rate-limit policy (pause / switch_ollama)
+        and returns its decision; any other error returns None (caller re-raises)."""
+        code = getattr(exc, "code", None)
+        if code in (429, 402):
+            return self.rate_limit_decision(code)
+        return None
 
     # =====================================================================
     # PHASE 2 -- research workbench
@@ -388,7 +413,7 @@ class GuiSession:
             "session_id": session_id, "target": self.target,
             "variables": self.get_variables(),
             "events": events,
-            "traffic": [e for e in events if e.get("type") == "traffic"],
+            "traffic": list(self._traffic),
             "findings": self.findings(),
             "config": self.config, "degraded": self.degraded,
         }
@@ -409,6 +434,23 @@ class GuiSession:
                 self.events.append(e)
                 self._evseq = max(self._evseq, int(e.get("seq", 0)))
         self._unproven_items = list((state.get("findings") or {}).get("identified_unproven", []))
+        for t in state.get("traffic", []):
+            self._traffic.append(t)
+        # BUG 8a: restore proven findings into the EvidenceStore so the panel/export
+        # and run_tool work after a resume (reconstructed as Finding objects).
+        if self._evidence is not None:
+            try:
+                from core.investigation import Finding
+                for p in (state.get("findings") or {}).get("proven", []):
+                    sev = p.get("severity") if p.get("severity") in ("info", "low", "medium", "high", "critical") else "medium"
+                    f = Finding(hypothesis_id="resumed", observation_ids=[], validation_ids=[],
+                                title=p.get("title") or "", description=p.get("title") or "",
+                                severity=sev, affected_target=p.get("affected_target", ""),
+                                evidence_summary=p.get("evidence", ""),
+                                reproducible_steps=p.get("repro") or [], strength="proven")
+                    self._evidence.findings[f.finding_id] = f
+            except Exception:
+                pass
         v = state.get("variables") or {}
         if self._evidence is not None and (v.get("cookies") or v.get("headers")):
             self._evidence.set_session_auth(cookies=v.get("cookies"), headers=v.get("headers"))

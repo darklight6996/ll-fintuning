@@ -277,6 +277,8 @@ class LLMService:
                 choices = obj.get("choices") or []
                 msg = (choices[0].get("message", {}) if choices else {}) or {}
                 content = msg.get("content") or ""
+                # GUI BUG 6: expose real token/cost usage for the spend counter.
+                self.last_usage = obj.get("usage") or {}
                 # ASSISTANT-MODE (2026-12-06): do NOT silently drop the model's
                 # reasoning. Expose message.reasoning / reasoning_content / thinking
                 # on the service (self.last_reasoning) so the free-reasoning copilot
@@ -369,6 +371,19 @@ class LLMService:
     def router(self):
         """Direct access to the underlying ModelRouter (for advanced use)."""
         return self._router
+
+
+def reset_llm_service(role: Optional[str] = None) -> None:
+    """GUI BUG 6: invalidate the cached LLMService(s) so a Config change (provider /
+    model / key) rebuilds the backend on the next get_llm_service() instead of
+    reusing the first run's cached model. role=None clears all roles."""
+    global _INSTANCES, _LOAD_ATTEMPTED
+    if role is None:
+        _INSTANCES.clear()
+        _LOAD_ATTEMPTED.clear()
+    else:
+        _INSTANCES.pop(role, None)
+        _LOAD_ATTEMPTED.pop(role, None)
 
 
 def get_llm_service(verbose: bool = True, role: str = "default") -> Optional[LLMService]:
