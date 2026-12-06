@@ -65,8 +65,13 @@ HOW TO ACT:
         quoted>","affected_target":..,"curl":"<working reproduction>"}   promote a PROVEN vuln. The
         framework independently re-checks the evidence and will DOWNGRADE a bare differential to a lead.
     {"action":"record_unproven","vuln_class":..,"summary":..,"limitation":"<why the tool could not
-        verify it>","manual_steps":"<exact payload/commands for the operator to test by hand>"}   use
-        this when you are confident of a vuln but hit a capability gap (e.g. no hosted DTD, engine limit).
+        verify it>","manual_steps":"<fallback by-hand steps>", and when you cannot auto-prove but judge
+        the vuln LIKELY, ALSO give a complete EXPLOITATION SETUP RUNBOOK:
+        "infrastructure":"<listeners/servers to stand up, with exact commands, e.g. interactsh-client /
+        a public HTTP server / netcat>", "host_files":"<exact file content(s) to host, e.g. the full
+        malicious .dtd>", "request":"<the exact request/payload to send to the target>",
+        "callback":"<the precise callback/evidence that confirms the bug>"}   -- so the operator can
+        stand up the setup and verify by hand.
     {"action":"ask_operator","question":"<question>"}   ask the human and wait.
 - ALWAYS prove impact or state the limitation. NEVER fabricate or inflate a finding. A confirmed signal
   with no concrete evidence is a lead, not a solved finding.
@@ -150,6 +155,105 @@ def extract_actions(text: str) -> List[AssistantAction]:
     return []
 
 
+# ---------------------------------------------------------------------------
+# OPERATOR CONTROL SURFACE (Part 9): explicit /commands AND natural language map
+# to the SAME intents. MANUAL (operator drives step by step) vs AUTONOMOUS (the
+# hunt runs itself). SAFETY is unchanged -- a /run still routes through the gated
+# executor; it is NOT a bypass.
+# ---------------------------------------------------------------------------
+
+# Friendly tool name -> registry action_id.
+_TOOL_ALIASES = {
+    "recon": "recon_scan", "recon_scan": "recon_scan", "scan": "recon_scan",
+    "dalfox": "dalfox_scan", "nuclei": "nuclei_scan", "sqlmap": "sqli_deep_scan",
+    "xxe": "xxe_probe", "xxe_probe": "xxe_probe", "ssrf": "ssrf_probe", "ssrf_probe": "ssrf_probe",
+    "race": "race_probe", "race_probe": "race_probe", "xss": "xss_probe", "xss_probe": "xss_probe",
+    "sqli": "sqli_probe", "sqli_probe": "sqli_probe", "idor": "idor_probe", "idor_probe": "idor_probe",
+    "browser": "browser_probe", "browser_probe": "browser_probe", "browser_exec": "browser_exec",
+    "http": "http_probe", "http_probe": "http_probe", "raw": "raw_http", "raw_http": "raw_http",
+    "crawl": "browser_probe", "endpoints": "endpoint_discovery", "endpoint_discovery": "endpoint_discovery",
+    "dir": "dir_brute", "dir_brute": "dir_brute", "fuzz": "param_fuzz", "param_fuzz": "param_fuzz",
+    "headers": "header_analysis", "self_script": "self_script",
+}
+_HUNT_CLASSES = {"idor", "xxe", "race", "xss", "ssrf", "access-control", "info-disclosure",
+                 "sqli", "lfi", "open-redirect", "ssti", "smuggling", "auth"}
+
+
+@dataclass
+class OperatorCommand:
+    intent: str                     # auto | manual | run | hunt | focus | stop | status | confirm | chat
+    tool: Optional[str] = None
+    args: str = ""
+    cls: Optional[str] = None
+    target: Optional[str] = None
+    text: str = ""
+
+
+def parse_operator_command(text: str) -> OperatorCommand:
+    """Map an operator line -- a /slash command OR a natural-language equivalent --
+    to one intent. Never raises; unknown input becomes a free-form 'chat' turn."""
+    raw = (text or "").strip()
+    low = raw.lower()
+    if not raw:
+        return OperatorCommand(intent="chat", text=raw)
+
+    # Explicit slash commands.
+    if raw.startswith("/"):
+        parts = raw[1:].split(None, 1)
+        cmd = parts[0].lower() if parts else ""
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if cmd in ("auto", "autonomous", "go"):
+            return OperatorCommand(intent="auto", text=raw)
+        if cmd in ("manual", "pause", "wait"):
+            return OperatorCommand(intent="manual", text=raw)
+        if cmd == "stop":
+            return OperatorCommand(intent="stop", text=raw)
+        if cmd == "status":
+            return OperatorCommand(intent="status", text=raw)
+        if cmd == "confirm":
+            return OperatorCommand(intent="confirm", args=rest, text=raw)
+        if cmd == "run":
+            rp = rest.split(None, 1)
+            tool = _TOOL_ALIASES.get(rp[0].lower()) if rp else None
+            return OperatorCommand(intent="run", tool=tool or (rp[0] if rp else None),
+                                   args=(rp[1] if len(rp) > 1 else ""), text=raw)
+        if cmd == "hunt":
+            return OperatorCommand(intent="hunt", cls=(rest.split() or [""])[0].lower() or None, text=raw)
+        if cmd == "focus":
+            return OperatorCommand(intent="focus", target=rest or None, text=raw)
+        # Unknown slash -> chat.
+        return OperatorCommand(intent="chat", text=raw)
+
+    # Natural language.
+    if low in ("stop", "halt", "abort"):
+        return OperatorCommand(intent="stop", text=raw)
+    if low in ("status", "where are we", "what's the status", "whats the status"):
+        return OperatorCommand(intent="status", text=raw)
+    if any(p in low for p in ("confirmed", "i verified", "it worked", "verified it")):
+        return OperatorCommand(intent="confirm", text=raw)
+    if any(p in low for p in ("manual", "wait for", "step by step", "one at a time", "stop auto")):
+        return OperatorCommand(intent="manual", text=raw)
+    # "hunt <class>" / "focus on <class> autonomously"
+    for cls in _HUNT_CLASSES:
+        if ("hunt" in low or "autonomous" in low or "on your own" in low) and cls in low:
+            return OperatorCommand(intent="hunt", cls=cls, text=raw)
+    if any(p in low for p in ("autonomous", "on your own", "find bugs", "go hunt", "hunt bugs", "take over")):
+        return OperatorCommand(intent="auto", text=raw)
+    # "focus on /endpoint" or "focus on the X param"
+    mfocus = re.search(r"focus(?:\s+on)?\s+(\S+)", low)
+    if mfocus and (mfocus.group(1).startswith("/") or "param" in low or "endpoint" in low):
+        tgt = re.search(r"focus(?:\s+on)?\s+(.+)", raw, re.IGNORECASE)
+        return OperatorCommand(intent="focus", target=(tgt.group(1).strip() if tgt else mfocus.group(1)), text=raw)
+    # "run/use/just do <tool>"
+    if any(v in low for v in ("run ", "use ", "just do ", "do ", "start with ")):
+        for alias, aid in _TOOL_ALIASES.items():
+            if re.search(rf"\b{re.escape(alias)}\b", low):
+                # crude arg grab: anything after the tool word
+                m = re.search(rf"\b{re.escape(alias)}\b\s+(.*)", low)
+                return OperatorCommand(intent="run", tool=aid, args=(m.group(1).strip() if m else ""), text=raw)
+    return OperatorCommand(intent="chat", text=raw)
+
+
 class AssistantLoop:
     """Drives the free-reasoning copilot over a target, reusing the agent's gated
     executor, blind scrub, and confirmation rigor."""
@@ -158,7 +262,8 @@ class AssistantLoop:
     _TRANSCRIPT_CHARS = 9000
 
     def __init__(self, agent, registry, chat_assistant, advisor=None,
-                 max_steps: int = 25, operator_io: Optional[Callable[[str], Optional[str]]] = None):
+                 max_steps: int = 25, operator_io: Optional[Callable[[str], Optional[str]]] = None,
+                 start_mode: str = "manual"):
         self.agent = agent
         self.registry = registry
         self.chat = chat_assistant
@@ -170,6 +275,12 @@ class AssistantLoop:
         self._leads = 0
         self._unproven: List[Dict[str, Any]] = []
         self._obs_count = 0
+        # Operator control surface (Part 9). Default MANUAL on start; the operator
+        # flips to AUTONOMOUS at will. A headless run (no operator_io) starts
+        # autonomous so unattended benchmarks still proceed.
+        self.mode = "autonomous" if (operator_io is None and start_mode == "manual") else start_mode
+        self.focus: Optional[str] = None          # endpoint/param the operator pinned
+        self.hunt_class: Optional[str] = None      # vuln class the autonomous loop focuses on
 
     # -- knowledge (on demand) --------------------------------------------
 
@@ -199,10 +310,17 @@ class AssistantLoop:
     def _build_prompt(self, target: str) -> str:
         tail = "\n".join(self._transcript)[-self._TRANSCRIPT_CHARS:]
         proven_note = (f"\nPROVEN so far: {self._proven}. " if self._proven else "")
+        directives = []
+        if self.hunt_class:
+            directives.append(f"OPERATOR DIRECTIVE: focus this hunt on the {self.hunt_class} vuln class.")
+        if self.focus:
+            directives.append(f"OPERATOR FOCUS: concentrate on endpoint/param '{self.focus}'.")
+        dblock = ("\n".join(directives) + "\n\n") if directives else ""
         return (
             f"AUTHORIZED TARGET (scope-locked): {target}\n"
             f"Findings proven: {self._proven} | leads: {self._leads} | identified-unproven: {len(self._unproven)}."
             f"{proven_note}\n\n"
+            f"{dblock}"
             f"=== ASSESSMENT TRANSCRIPT (your prior reasoning + real tool results) ===\n"
             f"{tail or '(nothing yet -- start by modeling the target)'}\n\n"
             f"Decide your next move. Emit exactly one ```tool block, or ask_operator, or state you are done."
@@ -285,15 +403,62 @@ class AssistantLoop:
                 f"signature / OOB interaction) or use record_unproven with manual steps.")
 
     def _record_unproven(self, payload: Dict[str, Any]) -> str:
+        # Part 10: a GUIDED-EXPLOITATION RUNBOOK when the tool can't auto-prove but
+        # judges the vuln likely -- infra to stand up, file(s) to host, request to
+        # send, callback to watch -- so the operator can confirm by hand.
+        runbook = {
+            "infrastructure": str(payload.get("infrastructure") or payload.get("infra") or ""),
+            "host_files": str(payload.get("host_files") or payload.get("files") or ""),
+            "request": str(payload.get("request") or payload.get("payload") or ""),
+            "callback": str(payload.get("callback") or payload.get("watch_for") or ""),
+        }
         item = {
             "vuln_class": str(payload.get("vuln_class") or ""),
             "summary": str(payload.get("summary") or ""),
             "limitation": str(payload.get("limitation") or "(not stated)"),
-            "manual_steps": str(payload.get("manual_steps") or payload.get("manual_verification") or "(not stated)"),
+            "manual_steps": str(payload.get("manual_steps") or payload.get("manual_verification") or ""),
+            "runbook": runbook,
+            "operator_confirmed": False,
         }
         self._unproven.append(item)
-        return (f"[IDENTIFIED-UNPROVEN] {item['vuln_class']}: {item['summary']}\n"
-                f"  limitation: {item['limitation']}\n  manual verification: {item['manual_steps']}")
+        idx = len(self._unproven)
+        lines = [f"[IDENTIFIED-UNPROVEN #{idx} -- follow these steps to confirm] "
+                 f"{item['vuln_class']}: {item['summary']}",
+                 f"  LIMITATION: {item['limitation']}"]
+        if any(runbook.values()):
+            lines.append("  EXPLOITATION SETUP RUNBOOK:")
+            if runbook["infrastructure"]:
+                lines.append(f"   1) Infrastructure to stand up: {runbook['infrastructure']}")
+            if runbook["host_files"]:
+                lines.append(f"   2) Host these file(s): {runbook['host_files']}")
+            if runbook["request"]:
+                lines.append(f"   3) Send to the target: {runbook['request']}")
+            if runbook["callback"]:
+                lines.append(f"   4) Watch for (confirms the bug): {runbook['callback']}")
+        elif item["manual_steps"]:
+            lines.append(f"  MANUAL VERIFICATION: {item['manual_steps']}")
+        lines.append(f"  (operator: run the setup, verify, then /confirm {idx} to record confirmation)")
+        return "\n".join(lines)
+
+    def _confirm_unproven(self, args: str) -> str:
+        """Operator ran a runbook by hand and verified it -- record the confirmation
+        (counted as proven-by-operator)."""
+        items = [it for it in self._unproven if not it["operator_confirmed"]]
+        if not items:
+            return "[confirm: no open identified-unproven item to confirm]"
+        target = None
+        try:
+            idx = int(str(args).strip()) - 1
+            if 0 <= idx < len(self._unproven):
+                target = self._unproven[idx]
+        except (ValueError, TypeError):
+            target = None
+        if target is None:
+            target = items[-1]      # most recent open runbook
+        target["operator_confirmed"] = True
+        self._proven += 1
+        return (f"[OPERATOR-CONFIRMED -> PROVEN] {target['vuln_class']}: {target['summary']} "
+                f"(verified by the operator via the runbook).")
 
     # -- operator chat ----------------------------------------------------
 
@@ -304,6 +469,108 @@ class AssistantLoop:
             return self.operator_io(prompt_text)
         except Exception:
             return None
+
+    def _status(self, target: str) -> str:
+        return (f"[STATUS] mode={self.mode} | target={target}"
+                f"{' | focus=' + self.focus if self.focus else ''}"
+                f"{' | hunt=' + self.hunt_class if self.hunt_class else ''} | "
+                f"proven={self._proven} leads={self._leads} unproven={len(self._unproven)}")
+
+    def _dispatch_command(self, cmd: "OperatorCommand", target: str) -> str:
+        """Apply one operator command. Returns a control token:
+        'stop' | 'proven' | 'continue'. Shared by MANUAL turns and the AUTONOMOUS
+        pause (so the operator can flip modes / steer mid-hunt)."""
+        if cmd.intent == "stop":
+            return "stop"
+        if cmd.intent == "auto":
+            self.mode = "autonomous"
+            self._transcript.append("[operator] -> AUTONOMOUS")
+            return "continue"
+        if cmd.intent == "manual":
+            self.mode = "manual"
+            self._transcript.append("[operator] -> MANUAL")
+            return "continue"
+        if cmd.intent == "hunt":
+            self.hunt_class = cmd.cls
+            self.mode = "autonomous"
+            self._transcript.append(f"[operator] hunt class = {cmd.cls}; -> AUTONOMOUS")
+            return "continue"
+        if cmd.intent == "focus":
+            self.focus = cmd.target
+            self._transcript.append(f"[operator] focus = {cmd.target}")
+            return "continue"
+        if cmd.intent == "status":
+            line = self._status(target)
+            self._transcript.append(line)
+            if self.operator_io:
+                print(line)
+            return "continue"
+        if cmd.intent == "confirm":
+            self._transcript.append(self._confirm_unproven(cmd.args))
+            return "continue"
+        if cmd.intent == "run":
+            if not cmd.tool:
+                self._transcript.append(f"[operator /run] unknown tool in: {cmd.text!r}")
+                return "continue"
+            params: Dict[str, Any] = {"target": self.focus or target}
+            action = AssistantAction(kind="engine", action_id=cmd.tool, parameters=params)
+            self._transcript.append(f"[operator /run {cmd.tool} {cmd.args}]".rstrip())
+            self._transcript.append(self._run_engine(action))
+            return "continue"
+        # chat: advisory model turn; in MANUAL we do NOT auto-execute -- we surface
+        # the model's reasoning/suggestion and let the operator decide (/run, /auto).
+        self._transcript.append(f"\n--- operator ---\n{cmd.text}")
+        raw = self.chat.generate_raw(prompt=self._build_prompt(target), max_new_tokens=2048,
+                                     system_prompt=_ASSISTANT_SYSTEM_PROMPT) or ""
+        self._transcript.append(f"\n--- assistant (advisory) ---\n{raw.strip() or '(no content)'}")
+        if extract_actions(raw):
+            self._transcript.append("[manual mode: the assistant proposed an action -- "
+                                    "type /run to execute it, or /auto to let it act on its own]")
+        return "continue"
+
+    def _autonomous_turn(self, target: str, idle: int) -> "tuple[Optional[str], int]":
+        """One free-reasoning turn. Returns (terminal_status_or_None, new_idle)."""
+        raw = self.chat.generate_raw(prompt=self._build_prompt(target), max_new_tokens=3072,
+                                     system_prompt=_ASSISTANT_SYSTEM_PROMPT) or ""
+        try:
+            reasoning = getattr(self.chat._get_llm_router(), "last_reasoning", None)
+        except Exception:
+            reasoning = None
+        self._transcript.append(f"\n--- turn (assistant) ---\n" + (raw.strip() or "(no content)"))
+        if reasoning and reasoning.strip() and reasoning.strip() not in raw:
+            self._transcript.append(f"[reasoning] {reasoning.strip()[:1200]}")
+
+        actions = extract_actions(raw)
+        asked = any(a.kind == "ask_operator" for a in actions)
+        if not actions or asked:
+            idle += 1
+            q = next((a.question for a in actions if a.kind == "ask_operator" and a.question), None)
+            if asked or idle >= self.IDLE_PAUSE_TURNS:
+                reply = self._ask_operator(q or "No runnable action proposed. Steer me, paste a "
+                                                "result, or a command (/run /auto /manual /stop):")
+                if reply and reply.strip():
+                    cmd = parse_operator_command(reply)
+                    if cmd.intent in ("stop", "auto", "manual", "hunt", "focus", "status", "run", "confirm"):
+                        tok = self._dispatch_command(cmd, target)
+                        return (("operator_stopped" if tok == "stop" else None), 0)
+                    self._transcript.append(f"\n--- operator ---\n{reply.strip()}")
+                    return (None, 0)
+                return ("idle_paused", idle)
+            return (None, idle)
+
+        idle = 0
+        action = actions[0]
+        if action.kind == "knowledge_lookup":
+            self._transcript.append(self._serve_knowledge(action.topic))
+        elif action.kind == "engine":
+            self._transcript.append(self._run_engine(action))
+        elif action.kind == "record_finding":
+            self._transcript.append(self._record_finding(action.payload))
+            if self._proven > 0:
+                return ("proven", idle)
+        elif action.kind == "record_unproven":
+            self._transcript.append(self._record_unproven(action.payload))
+        return (None, idle)
 
     # -- main loop --------------------------------------------------------
 
@@ -325,56 +592,29 @@ class AssistantLoop:
         idle = 0
         steps = 0
         status = "exhausted"
-        self._transcript.append(f"TARGET: {target}")
+        self._transcript.append(f"TARGET: {target} | start mode: {self.mode}")
         while steps < self.max_steps:
             steps += 1
-            raw = self.chat.generate_raw(
-                prompt=self._build_prompt(target), max_new_tokens=3072,
-                system_prompt=_ASSISTANT_SYSTEM_PROMPT,
-            ) or ""
-            # Reasoning tokens (if the backend exposed them) are shown too.
-            try:
-                reasoning = getattr(self.chat._get_llm_router(), "last_reasoning", None)
-            except Exception:
-                reasoning = None
-            self._transcript.append(f"\n--- turn {steps} (assistant) ---\n" + (raw.strip() or "(no content)"))
-            if reasoning and reasoning.strip() and reasoning.strip() not in raw:
-                self._transcript.append(f"[reasoning] {reasoning.strip()[:1200]}")
-
-            actions = extract_actions(raw)
-            asked = any(a.kind == "ask_operator" for a in actions)
-
-            if not actions or asked:
-                idle += 1
-                q = next((a.question for a in actions if a.kind == "ask_operator" and a.question), None)
-                if asked or idle >= self.IDLE_PAUSE_TURNS:
-                    # Pause and hand control to the operator instead of spinning API calls.
-                    reply = self._ask_operator(q or "No runnable action proposed. How should I proceed "
-                                                     "(steer / paste a result / 'stop')?")
-                    if reply and reply.strip():
-                        if reply.strip().lower() in ("stop", "quit", "done", "exit"):
-                            status = "operator_stopped"
-                            break
-                        self._transcript.append(f"\n--- operator ---\n{reply.strip()}")
-                        idle = 0
-                        continue
-                    status = "idle_paused"
+            if self.mode == "manual":
+                # MANUAL: the operator drives step by step.
+                reply = self._ask_operator(
+                    f"MANUAL [{self.focus or 'no focus'}] > command "
+                    f"(/auto /run <tool> /hunt <class> /focus <ep> /status /confirm /stop, or ask):")
+                if reply is None:
+                    # No operator available (headless) -> fall through to autonomous.
+                    self.mode = "autonomous"
+                    steps -= 1
+                    continue
+                tok = self._dispatch_command(parse_operator_command(reply), target)
+                if tok == "stop":
+                    status = "operator_stopped"
                     break
                 continue
-
-            idle = 0
-            action = actions[0]        # one move per turn (reviewable copilot cadence)
-            if action.kind == "knowledge_lookup":
-                self._transcript.append(self._serve_knowledge(action.topic))
-            elif action.kind == "engine":
-                self._transcript.append(self._run_engine(action))
-            elif action.kind == "record_finding":
-                self._transcript.append(self._record_finding(action.payload))
-                if self._proven > 0:
-                    status = "proven"
-                    break
-            elif action.kind == "record_unproven":
-                self._transcript.append(self._record_unproven(action.payload))
+            # AUTONOMOUS: the free-reasoning hunt runs itself.
+            terminal, idle = self._autonomous_turn(target, idle)
+            if terminal is not None:
+                status = terminal
+                break
 
         if steps >= self.max_steps and status == "exhausted":
             status = "max_steps_reached"
@@ -383,6 +623,7 @@ class AssistantLoop:
         return {
             "status": status,
             "mode": "assistant",
+            "final_control_mode": self.mode,
             "steps_run": steps,
             "findings_count": findings_count,
             "proven_findings": self._proven,
