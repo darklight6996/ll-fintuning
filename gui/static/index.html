@@ -20,6 +20,13 @@
       | blocked <span x-text="egress.blocked||0"></span></div>
     <div class="text-xs mono">spend: <span x-text="'$'+spend.toFixed(4)+' / '+calls+' calls'"></span></div>
     <div class="flex-1"></div>
+    <div class="flex gap-1 items-center">
+      <template x-for="(p,name) in pills" :key="name">
+        <span class="text-[10px] mono px-1.5 py-0.5 rounded" :class="p.ok?'bg-emerald-800':'bg-rose-900'"
+              :title="p.detail" x-text="name"></span>
+      </template>
+      <button @click="preflight()" class="text-[10px] bg-slate-700 rounded px-1.5 py-0.5">↻</button>
+    </div>
     <button @click="stop()" class="bg-red-600 hover:bg-red-500 px-3 py-1 rounded font-bold text-sm">■ STOP NOW</button>
   </div>
 
@@ -71,6 +78,52 @@
         </template>
       </div>
     </div>
+
+    <div class="bg-slate-900 rounded-xl p-3 text-sm">
+      <div class="font-bold">Tool palette</div>
+      <div class="flex flex-wrap gap-1 mt-1">
+        <template x-for="t in engines" :key="t">
+          <button @click="runTool(t)" class="bg-slate-800 hover:bg-indigo-700 rounded px-2 py-1 text-[11px] mono" x-text="t"></button>
+        </template>
+      </div>
+    </div>
+
+    <div class="bg-slate-900 rounded-xl p-3 text-sm space-y-1">
+      <div class="font-bold">Test My Payload</div>
+      <select x-model="payloadTool" class="w-full bg-slate-800 rounded p-1 text-xs mono">
+        <option value="raw_http">raw HTTP (byte-exact)</option>
+        <template x-for="t in engines" :key="t"><option :value="t" x-text="t"></option></template>
+      </select>
+      <textarea x-model="payloadText" placeholder="paste raw HTTP request or payload" class="w-full h-24 bg-slate-800 rounded p-1 mono text-xs"></textarea>
+      <div class="flex gap-1">
+        <button @click="firePayload()" class="flex-1 bg-indigo-700 rounded p-1">Fire (scope-locked)</button>
+        <button @click="send('analyze the last Test-My-Payload response')" class="bg-slate-700 rounded px-2" title="ask the AI to analyze">AI?</button>
+      </div>
+    </div>
+
+    <div class="bg-slate-900 rounded-xl p-3 text-sm space-y-1">
+      <div class="flex items-center"><div class="font-bold">Findings</div>
+        <button @click="refreshFindings()" class="ml-auto text-xs bg-slate-700 rounded px-2">↻</button></div>
+      <template x-for="f in (findings.proven||[])" :key="f.id">
+        <div class="text-xs mono bg-emerald-900/40 rounded p-1"><span class="text-emerald-400">PROVEN</span> <span x-text="f.title||f.vuln_class"></span></div>
+      </template>
+      <template x-for="(u,i) in (findings.identified_unproven||[])" :key="i">
+        <div class="text-xs mono bg-amber-900/40 rounded p-1"><span class="text-amber-400">UNPROVEN</span> <span x-text="(u.vuln_class||'')+': '+(u.summary||'')"></span></div>
+      </template>
+      <div class="flex gap-1 pt-1">
+        <button @click="exportReport('md')" class="flex-1 bg-sky-700 rounded p-1">Export MD</button>
+        <button @click="exportReport('json')" class="flex-1 bg-sky-700 rounded p-1">Export JSON</button>
+      </div>
+    </div>
+
+    <div class="bg-slate-900 rounded-xl p-3 text-sm space-y-1">
+      <div class="flex items-center"><div class="font-bold">Sessions</div>
+        <button @click="saveSession()" class="ml-auto text-xs bg-slate-700 rounded px-2">Save</button></div>
+      <select x-model="resumeId" class="w-full bg-slate-800 rounded p-1 text-xs mono">
+        <template x-for="s in sessions" :key="s"><option :value="s" x-text="s"></option></template>
+      </select>
+      <button @click="resume()" class="w-full bg-slate-700 rounded p-1 text-xs">Resume selected</button>
+    </div>
   </div>
 
   <!-- center: chat / reasoning stream -->
@@ -97,9 +150,12 @@
     <div class="flex-1 overflow-auto text-xs mono space-y-1">
       <template x-for="t in filteredTraffic()" :key="t.seq">
         <div class="bg-slate-800 rounded p-1">
-          <span class="text-emerald-400" x-text="t.method"></span>
-          <span x-text="t.status||''" class="text-amber-300"></span>
-          <span class="text-slate-500" x-text="'t'+(t.turn_id||'?')"></span>
+          <div class="flex items-center gap-1">
+            <span class="text-emerald-400" x-text="t.method"></span>
+            <span x-text="t.status||''" class="text-amber-300"></span>
+            <span class="text-slate-500" x-text="'t'+(t.turn_id||'?')"></span>
+            <button @click="sendToPayload(t)" class="ml-auto text-[10px] bg-slate-700 hover:bg-indigo-700 rounded px-1">Replay/Edit</button>
+          </div>
           <div class="truncate" x-text="t.url"></div>
         </div>
       </template>
@@ -127,7 +183,19 @@ function cockpit(){return{
   keyMasked:'', target:'', msg:'', mode:'manual', degraded:false, spend:0, calls:0,
   stream:[], traffic:[], egress:{}, vars:{cookies:{},headers:{},oob_server:''},
   approval:null, approvalArgv:'', trafFilter:'', cookieKV:'',
-  init(){ this.ws(); fetch('/api/config').then(r=>r.json()).then(c=>{this.keyMasked=c.openrouter_key_masked}); this.refreshVars(); },
+  pills:{}, engines:[], payloadTool:'raw_http', payloadText:'', findings:{proven:[],identified_unproven:[]}, sessions:[], resumeId:'',
+  init(){ this.ws(); fetch('/api/config').then(r=>r.json()).then(c=>{this.keyMasked=c.openrouter_key_masked}); this.refreshVars(); this.preflight(); this.loadTools(); this.loadSessions(); },
+  preflight(){ fetch('/api/preflight').then(r=>r.json()).then(p=>this.pills=p); },
+  loadTools(){ fetch('/api/tools').then(r=>r.json()).then(d=>this.engines=d.engines||[]); },
+  runTool(t){ this.stream.push({seq:Date.now(),type:'operator',text:'/run '+t}); fetch('/api/run_tool',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({tool:t,params:{}})}); },
+  firePayload(){ let b=(this.payloadTool=='raw_http')?{raw:this.payloadText,target:this.target}:{tool:this.payloadTool,params:{payload:this.payloadText},target:this.target};
+    fetch('/api/test_payload',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)}).then(r=>r.json()).then(res=>this.stream.push({seq:Date.now(),type:'content',text:'[test-my-payload '+this.payloadTool+'] '+(res.status||'')})); },
+  sendToPayload(t){ this.payloadTool='raw_http'; fetch('/api/replay',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({entry:t})}); this.payloadText='(replaying '+t.method+' '+t.url+' — edit above and Fire to modify)'; },
+  refreshFindings(){ fetch('/api/findings').then(r=>r.json()).then(f=>this.findings=f); },
+  exportReport(fmt){ fetch('/api/export').then(r=>r.json()).then(o=>{ let data=(fmt=='md')?o.markdown:JSON.stringify(o.json,null,2); let blob=new Blob([data],{type:'text/plain'}); let a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='report.'+(fmt=='md'?'md':'json'); a.click(); }); },
+  loadSessions(){ fetch('/api/sessions').then(r=>r.json()).then(d=>this.sessions=d.sessions||[]); },
+  saveSession(){ fetch('/api/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})}).then(()=>this.loadSessions()); },
+  resume(){ if(!this.resumeId)return; fetch('/api/resume',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({session_id:this.resumeId})}).then(r=>r.json()).then(d=>{if(d.ok){this.target=d.state.target||this.target; this.refreshVars(); this.refreshFindings();}}); },
   ws(){ let s=new WebSocket((location.protocol=='https:'?'wss':'ws')+'://'+location.host+'/ws');
     s.onmessage=(m)=>{let e=JSON.parse(m.data); this.onEvent(e);};
     s.onclose=()=>setTimeout(()=>this.ws(),1500); },

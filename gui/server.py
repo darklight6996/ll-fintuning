@@ -114,6 +114,9 @@ class _Cockpit:
         self.executor = self.agent.executor
         self.executor.approval_callback = gs.approval_callback      # IN-GUI Tier-2 modal
         self.executor.traffic_callback = gs.traffic_callback         # live traffic inspector
+        gs.bind(self.agent, self.agent.get_action_registry(), target=target)   # tool palette / test-my-payload
+        gs.target = target
+        gs.session_id = self.agent.session_mgr.active_session_name or None
 
         # Chat that emits reasoning + content to the cockpit.
         class _EmittingChat(ChatAssistant):
@@ -142,8 +145,11 @@ class _Cockpit:
         def _run():
             try:
                 result = loop.run(target)
+                gs.ingest_result(result)      # pull identified-unproven (+ runbooks) into findings
                 gs.emit_finding(result={k: v for k, v in result.items() if k != "transcript"})
                 gs._emit("done", result={k: v for k, v in result.items() if k != "transcript"})
+                if gs.session_id:
+                    gs.save(gs.session_id)     # persist so a refresh/restart resumes the hunt
             except Exception as exc:
                 gs._emit("error", error=f"{type(exc).__name__}: {exc}")
 
@@ -219,6 +225,72 @@ def _build_app():
     @app.get("/api/egress")
     def api_egress():
         return JSONResponse(COCKPIT.egress_stats())
+
+    # ---- Phase 2: workbench endpoints ----
+    _ENGINES = ["recon_scan", "dalfox_scan", "nuclei_scan", "xxe_probe", "ssrf_probe",
+                "browser_exec", "race_probe", "raw_http", "http_probe", "browser_probe",
+                "self_script", "oob_client"]
+
+    @app.get("/api/preflight")
+    def api_preflight(live: bool = False):
+        gs = COCKPIT.session
+        from gui.session import GuiSession as _GS
+        return JSONResponse((gs or _GS()).preflight(live=bool(live)))
+
+    @app.get("/api/tools")
+    def api_tools():
+        return JSONResponse({"engines": _ENGINES})
+
+    @app.post("/api/run_tool")
+    async def api_run_tool(body: Dict[str, Any]):
+        if COCKPIT.session is None:
+            return JSONResponse({"status": "error", "error": "no session"}, status_code=409)
+        return JSONResponse(COCKPIT.session.run_tool(str(body.get("tool", "")), body.get("params") or {}))
+
+    @app.post("/api/test_payload")
+    async def api_test_payload(body: Dict[str, Any]):
+        if COCKPIT.session is None:
+            return JSONResponse({"status": "error", "error": "no session"}, status_code=409)
+        return JSONResponse(COCKPIT.session.test_payload(
+            tool=body.get("tool"), raw=body.get("raw"), params=body.get("params") or {},
+            target=body.get("target")))
+
+    @app.post("/api/replay")
+    async def api_replay(body: Dict[str, Any]):
+        if COCKPIT.session is None:
+            return JSONResponse({"status": "error", "error": "no session"}, status_code=409)
+        return JSONResponse(COCKPIT.session.replay_traffic(body.get("entry") or {}, body.get("edited_raw")))
+
+    @app.get("/api/findings")
+    def api_findings():
+        return JSONResponse(COCKPIT.session.findings() if COCKPIT.session else {})
+
+    @app.get("/api/export")
+    def api_export():
+        return JSONResponse(COCKPIT.session.export_report() if COCKPIT.session else {})
+
+    @app.get("/api/sessions")
+    def api_sessions():
+        from gui.session import GuiSession as _GS
+        return JSONResponse({"sessions": _GS.list_sessions()})
+
+    @app.post("/api/save")
+    async def api_save(body: Dict[str, Any]):
+        if COCKPIT.session is None:
+            return JSONResponse({"ok": False}, status_code=409)
+        return JSONResponse({"path": COCKPIT.session.save(str(body.get("session_id") or COCKPIT.session.session_id or "gui_session"))})
+
+    @app.post("/api/resume")
+    async def api_resume(body: Dict[str, Any]):
+        from core.investigation import EvidenceStore
+        from gui.session import GuiSession
+        gs = GuiSession(evidence_store=EvidenceStore())
+        try:
+            state = gs.load(str(body.get("session_id", "")))
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
+        COCKPIT.session = gs
+        return JSONResponse({"ok": True, "state": {k: v for k, v in state.items() if k != "events"}})
 
     @app.websocket("/ws")
     async def ws(sock: WebSocket):

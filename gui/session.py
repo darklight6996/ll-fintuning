@@ -47,6 +47,12 @@ class GuiSession:
         self._proc = None
         self._evidence = evidence_store
         self.degraded = False
+        # Phase 2 workbench state.
+        self.target: Optional[str] = None
+        self.session_id: Optional[str] = None
+        self.agent = None          # bound in start() / bind(); gives executor + registry
+        self.registry = None
+        self._unproven_items: List[Dict[str, Any]] = []   # identified-unproven (+ runbook)
 
     # -- event stream -----------------------------------------------------
 
@@ -193,3 +199,227 @@ class GuiSession:
             return "switch_ollama"
         self._emit("rate_limit_pause", reason=f"HTTP {http_code}: paused -- operator decision needed")
         return "pause"
+
+    # =====================================================================
+    # PHASE 2 -- research workbench
+    # =====================================================================
+
+    def bind(self, agent: Any, registry: Any = None, target: Optional[str] = None) -> None:
+        """Attach the agent (its gated executor + action registry) so the tool
+        palette / Test-My-Payload can dispatch through the SAME safety path."""
+        self.agent = agent
+        self.registry = registry if registry is not None else (
+            agent.get_action_registry() if hasattr(agent, "get_action_registry") else None)
+        if target:
+            self.target = target
+
+    # -- tool palette + Test My Payload (all through the gated executor) ---
+
+    def run_tool(self, tool: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Run ONE engine on the current target/endpoint via the agent's gated
+        executor. SAFETY: scope-lock + egress + sandbox + (real-target) the Tier-2
+        approval modal all still apply -- a palette click is NOT a bypass."""
+        if self.agent is None or self.registry is None:
+            return {"status": "error", "error": "no agent bound (start a session first)"}
+        from core.action_contract import AIActionProposal
+        p = dict(params or {})
+        target = p.get("target") or self.target or getattr(self.agent.scope, "target", "")
+        p.setdefault("target", target)
+        proposal = AIActionProposal(decision="propose_action", action_id=tool, target=target,
+                                    parameters=p, rationale="GUI tool-palette / test-my-payload")
+        try:
+            res = self.agent.executor.execute_action(
+                proposal=proposal, registry=self.registry, scope=self.agent.scope,
+                execution_history=self.agent.session_mgr.state.get("autonomous_execution_history", [])
+                if getattr(self.agent, "session_mgr", None) else [],
+                mode=getattr(self.agent, "mode", "automated"))
+        except Exception as exc:
+            res = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+        self._emit("tool_result", tool=tool, status=res.get("status"),
+                   rejection=res.get("rejection_reason"),
+                   stdout=(res.get("results", [{}])[0].get("stdout", "")[:4000] if res.get("results") else ""))
+        return res
+
+    def test_payload(self, *, tool: Optional[str] = None, raw: Optional[str] = None,
+                     params: Optional[Dict[str, Any]] = None, target: Optional[str] = None) -> Dict[str, Any]:
+        """Fire a model/operator-supplied payload scope-locked through EgressProxy.
+        raw=<bytes/text> -> raw_http (byte-exact); tool=<engine> -> that engine with
+        params. Returns the executor result (response visible in the traffic inspector)."""
+        p = dict(params or {})
+        if target:
+            p["target"] = target
+        if raw is not None:
+            p.setdefault("payload_raw", raw)
+            p.setdefault("hypothesis", "operator Test-My-Payload (raw)")
+            return self.run_tool("raw_http", p)
+        if tool:
+            return self.run_tool(tool, p)
+        return {"status": "error", "error": "test_payload needs a tool or a raw request"}
+
+    @staticmethod
+    def traffic_entry_to_raw(entry: Dict[str, Any]) -> str:
+        """Reconstruct a raw HTTP request string from a Traffic Inspector row, for
+        Replay/Edit in Test My Payload."""
+        from urllib.parse import urlsplit
+        u = urlsplit(entry.get("url", ""))
+        path = (u.path or "/") + (("?" + u.query) if u.query else "")
+        method = entry.get("method", "GET")
+        headers = entry.get("req_headers") or {}
+        lines = [f"{method} {path} HTTP/1.1"]
+        if "Host" not in headers and u.hostname:
+            lines.append(f"Host: {u.hostname}")
+        for k, v in headers.items():
+            lines.append(f"{k}: {v}")
+        body = entry.get("req_body") or ""
+        return "\r\n".join(lines) + "\r\n\r\n" + body
+
+    def replay_traffic(self, entry: Dict[str, Any], edited_raw: Optional[str] = None) -> Dict[str, Any]:
+        """Replay (optionally edited) a request the AI already sent, scope-locked."""
+        raw = edited_raw if edited_raw is not None else self.traffic_entry_to_raw(entry)
+        tgt = entry.get("url") or self.target
+        return self.test_payload(raw=raw, target=tgt)
+
+    # -- findings + export -------------------------------------------------
+
+    def ingest_result(self, result: Dict[str, Any]) -> None:
+        """Pull the assistant loop's identified-unproven items (with runbooks) into
+        the workbench's findings view (proven findings come from the EvidenceStore)."""
+        for it in (result or {}).get("identified_unproven", []) or []:
+            self._unproven_items.append(it)
+
+    def findings(self) -> Dict[str, Any]:
+        proven, leads = [], []
+        if self._evidence is not None:
+            for fid, f in getattr(self._evidence, "findings", {}).items():
+                rec = {
+                    "id": fid, "strength": getattr(f, "strength", "proven"),
+                    "title": getattr(f, "title", ""), "severity": getattr(f, "severity", ""),
+                    "vuln_class": getattr(f, "vuln_class", None),
+                    "evidence": getattr(f, "evidence_summary", "") or getattr(f, "description", ""),
+                    "repro": getattr(f, "reproducible_steps", []) or [],
+                    "affected_target": getattr(f, "affected_target", ""),
+                }
+                (proven if rec["strength"] == "proven" else leads if rec["strength"] == "lead" else leads).append(rec)
+        return {"proven": [p for p in proven if p["strength"] == "proven"],
+                "leads": leads, "identified_unproven": list(self._unproven_items)}
+
+    def export_report(self) -> Dict[str, Any]:
+        """Export the assessment as Markdown + JSON (JSON via core/risk_assessment.
+        build_risk_report)."""
+        f = self.findings()
+        md: List[str] = [f"# Security Assessment Report", "",
+                         f"**Target:** {self.target or '(unset)'}  ",
+                         f"**Proven:** {len(f['proven'])} | **Identified-unproven:** {len(f['identified_unproven'])} "
+                         f"| **Leads:** {len(f['leads'])}", ""]
+        for p in f["proven"]:
+            md += [f"## [PROVEN] {p['title'] or p['vuln_class']} ({p['severity']})",
+                   f"- Affected: `{p['affected_target']}`",
+                   f"- Evidence: {p['evidence']}",
+                   "- Reproduction:"] + [f"  {i+1}. {s}" for i, s in enumerate(p["repro"])] + [""]
+        for u in f["identified_unproven"]:
+            rb = u.get("runbook") or {}
+            md += [f"## [IDENTIFIED-UNPROVEN] {u.get('vuln_class', '')}: {u.get('summary', '')}",
+                   f"- Limitation: {u.get('limitation', '')}"]
+            if any(rb.values()):
+                md += ["- **Exploitation setup runbook:**",
+                       f"  1. Infrastructure: {rb.get('infrastructure', '')}",
+                       f"  2. Host files: {rb.get('host_files', '')}",
+                       f"  3. Send: {rb.get('request', '')}",
+                       f"  4. Watch for: {rb.get('callback', '')}"]
+            elif u.get("manual_steps"):
+                md += [f"- Manual verification: {u.get('manual_steps')}"]
+            md += [""]
+        try:
+            from core.risk_assessment import build_risk_report
+            risk = build_risk_report(self._evidence) if self._evidence is not None else {}
+        except Exception as exc:
+            risk = {"error": f"risk report unavailable: {type(exc).__name__}: {exc}"}
+        return {"markdown": "\n".join(md),
+                "json": {"target": self.target, "findings": f, "risk_assessment": risk}}
+
+    # -- startup preflight health pills -----------------------------------
+
+    def preflight(self, live: bool = False) -> Dict[str, Dict[str, Any]]:
+        """Green/red status for the operator BEFORE a turn is burned. Network
+        liveness only when live=True (off by default so it is instant/offline)."""
+        import importlib.util
+        import shutil
+        pills: Dict[str, Dict[str, Any]] = {}
+        orkey = bool(os.environ.get("OPENROUTER_API_KEY"))
+        pills["openrouter"] = {"ok": orkey, "detail": "key set" if orkey else "no key",
+                               "model": os.environ.get("OPENROUTER_MODEL", "")}
+        if live and orkey:
+            try:
+                from core.services.llm_service import get_llm_service
+                svc = get_llm_service(verbose=False, role="planner")
+                pills["openrouter"]["ok"] = bool(svc and getattr(svc, "mode", None) == "openrouter"
+                                                 and (svc.generate("Reply OK") or "").strip())
+                pills["openrouter"]["detail"] = "serving" if pills["openrouter"]["ok"] else "key set, not serving"
+            except Exception as exc:
+                pills["openrouter"] = {"ok": False, "detail": f"not serving: {type(exc).__name__}"}
+        pills["ollama"] = {"ok": bool(os.environ.get("OLLAMA_BASE_URL")),
+                           "detail": os.environ.get("OLLAMA_MODEL", "")}
+        pills["playwright"] = {"ok": importlib.util.find_spec("playwright") is not None,
+                               "detail": "browser engines"}
+        oob = os.environ.get("PENTEST_OOB_SERVER", "oast.pro")
+        pills["oob"] = {"ok": bool(oob), "detail": oob}
+        for binary in ("dalfox", "nuclei", "sqlmap", "ffuf"):
+            path = shutil.which(binary)
+            pills[binary] = {"ok": path is not None, "detail": path or "not on PATH"}
+        return pills
+
+    # -- session persistence + resume -------------------------------------
+
+    @staticmethod
+    def _session_path(session_id: str):
+        from pathlib import Path
+        return Path(".assessments") / session_id / "gui_state.json"
+
+    def save(self, session_id: str) -> str:
+        """Persist chat turns, variables, findings, and the traffic index under
+        .assessments/<session_id>/ so a refresh / FastAPI restart doesn't wipe a hunt."""
+        import json
+        from pathlib import Path
+        self.session_id = session_id
+        p = self._session_path(session_id)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        events = list(self.events)[-2000:]
+        state = {
+            "session_id": session_id, "target": self.target,
+            "variables": self.get_variables(),
+            "events": events,
+            "traffic": [e for e in events if e.get("type") == "traffic"],
+            "findings": self.findings(),
+            "config": self.config, "degraded": self.degraded,
+        }
+        Path(p).write_text(json.dumps(state, default=str, indent=1), encoding="utf-8")
+        self._emit("session_saved", session_id=session_id)
+        return str(p)
+
+    def load(self, session_id: str) -> Dict[str, Any]:
+        import json
+        p = self._session_path(session_id)
+        state = json.loads(p.read_text(encoding="utf-8"))
+        self.session_id = session_id
+        self.target = state.get("target")
+        self.config.update(state.get("config") or {})
+        self.degraded = bool(state.get("degraded"))
+        with self._lock:
+            for e in state.get("events", []):
+                self.events.append(e)
+                self._evseq = max(self._evseq, int(e.get("seq", 0)))
+        self._unproven_items = list((state.get("findings") or {}).get("identified_unproven", []))
+        v = state.get("variables") or {}
+        if self._evidence is not None and (v.get("cookies") or v.get("headers")):
+            self._evidence.set_session_auth(cookies=v.get("cookies"), headers=v.get("headers"))
+        if v.get("oob_server"):
+            os.environ["PENTEST_OOB_SERVER"] = v["oob_server"]
+        return state
+
+    @staticmethod
+    def list_sessions() -> List[str]:
+        from pathlib import Path
+        base = Path(".assessments")
+        if not base.exists():
+            return []
+        return sorted(d.name for d in base.iterdir() if (d / "gui_state.json").exists())
