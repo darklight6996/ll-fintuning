@@ -34,3 +34,7 @@ cryptography  # RSA/AES for the D2 OOB interactsh client (core/tools/oob_client.
 # Testing
 pytest
 pydantic>=2.0
+
+# GUI Phase 1 cockpit (optional -- only needed to run gui/server.py; pure-Python, no npm)
+fastapi
+uvicorn

@@ -239,6 +239,37 @@ class EgressProxy:
         self._thread: Optional[threading.Thread] = None
         self.host: str = "127.0.0.1"
         self.port: int = 0
+        # GUI Phase 1 -- LIVE TRAFFIC INSPECTOR inside the proxy (NOT the 8 runners).
+        # A bounded ring buffer of mediated requests, each tagged with the current
+        # turn_id, plus an optional callback the GUI subscribes to for live stream.
+        self.traffic: Deque[Dict[str, Any]] = collections.deque(maxlen=int(os.environ.get("PENTEST_TRAFFIC_RING", "500")))
+        self.traffic_callback: Optional[Any] = None   # callable(entry: dict) -> None
+        self._turn_id: Optional[str] = None
+        self._traffic_seq: int = 0
+
+    def set_turn(self, turn_id: Optional[str]) -> None:
+        """Tag subsequent recorded traffic with this turn/step id (set by the loop)."""
+        self._turn_id = turn_id
+
+    def _record_traffic(self, **fields: Any) -> None:
+        """Append one mediated request to the ring buffer + notify the live callback.
+        Best-effort: never raises into request handling."""
+        try:
+            self._traffic_seq += 1
+            entry = {"seq": self._traffic_seq, "turn_id": self._turn_id, "ts": time.time()}
+            entry.update(fields)
+            self.traffic.append(entry)
+            cb = self.traffic_callback
+            if cb is not None:
+                try:
+                    cb(entry)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def recent_traffic(self, limit: int = 200) -> List[Dict[str, Any]]:
+        return list(self.traffic)[-int(limit):]
 
     @property
     def proxy_url(self) -> str:
@@ -299,6 +330,10 @@ class EgressProxy:
                     upstream.settimeout(proxy_self.policy.request_timeout)
                     self.send_response(200, "Connection Established")
                     self.end_headers()
+                    # GUI traffic inspector: CONNECT metadata only (the tunnel is
+                    # opaque TLS; we record that a host:port tunnel was opened).
+                    proxy_self._record_traffic(kind="connect", method="CONNECT",
+                                               url=f"{host}:{port}", host=host, port=port, status=200)
                     self._tunnel(self.connection, upstream, proxy_self.policy.request_timeout)
                 except socket.timeout:
                     self._send_blocked(504, "egress_timeout", f"Upstream CONNECT to {host}:{port} timed out.")
@@ -395,6 +430,17 @@ class EgressProxy:
                     conn.request(self.command, path_query, body=body, headers=fwd_headers)
                     resp = conn.getresponse()
                     resp_body = resp.read()
+
+                    # GUI live traffic inspector: record this mediated request
+                    # (turn-tagged) inside the proxy -- one place, not 8 runners.
+                    proxy_self._record_traffic(
+                        kind="http", method=self.command, url=full_url, host=host, port=port,
+                        req_headers=dict(fwd_headers),
+                        req_body=(body[:2000].decode("utf-8", "replace") if body else ""),
+                        status=resp.status,
+                        resp_headers={hk: hv for hk, hv in resp.getheaders()},
+                        resp_body=(resp_body[:4000].decode("utf-8", "replace") if resp_body else ""),
+                    )
 
                     # Redirect validation against allowlist (blocks 3xx to foreign hosts)
                     if resp.status in (301, 302, 303, 307, 308):

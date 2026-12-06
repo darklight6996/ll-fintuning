@@ -118,6 +118,20 @@ class CommandExecutor:
             read_only: If True, commands are only formatted and explained, never run automatically.
         """
         self.read_only = read_only
+        # GUI Phase 1: pluggable approval callback for Gate 9. Default None keeps
+        # the CLI behavior (sys.stdin.isatty() + input() prompt). A GUI/host sets
+        # this to a callable(request:dict) -> {"decision":"approve"|"edit"|"reject",
+        # "argv": <optional edited argv_list>} so a REAL-target Tier-2 action is
+        # approved out-of-band (over a WebSocket) instead of dead-ending in
+        # pending_approval on a TTY-less worker. Lab auto-approve is unchanged and
+        # happens BEFORE this callback is ever consulted.
+        self.approval_callback = None
+        # GUI Phase 1: live traffic inspector hooks. The host sets traffic_callback
+        # (forwarded into each per-action EgressProxy) and current_turn_id (to tag
+        # recorded requests). _last_proxy exposes the most recent proxy's stats().
+        self.traffic_callback = None
+        self.current_turn_id = None
+        self._last_proxy = None
         self._stealth_ctl = None  # lazily built from scope on first execute_action()
         # Blast-radius accounting (BUILD SPEC v1 workstream B, Part 2): cumulative
         # count of subprocess commands this executor instance has run, enforced
@@ -848,31 +862,63 @@ class CommandExecutor:
                 needs_approval = True
 
         if needs_approval:
-            if not approver_present:
+            # GUI Phase 1: a pluggable approval callback takes precedence over the
+            # TTY prompt -- it lets a GUI/host approve out-of-band (over a
+            # WebSocket) so a TTY-less worker no longer dead-ends in
+            # pending_approval. The callback gets {action_id, target, argv_or_code,
+            # risk_tier, description} and returns Approve / Edit (modify argv first)
+            # / Reject. The lab auto-approve rules above already fired; this only
+            # governs the genuinely-needs-a-human path.
+            cb = getattr(self, "approval_callback", None)
+            if cb is not None:
+                req = {
+                    "action_id": action_id, "target": target_kind, "risk_tier": tier,
+                    "risk_level": getattr(defn, "risk_level", None),
+                    "description": getattr(defn, "description", ""),
+                    "argv_or_code": [list(c) for c in argv_list],
+                }
+                try:
+                    decision = cb(req) or {}
+                except Exception as exc:
+                    return _gate_result("declined", f"Approval callback error: {type(exc).__name__}: {exc}",
+                                        "approval_denied")
+                verdict = str(decision.get("decision", "reject")).lower()
+                if verdict == "approve":
+                    approval_record["approved_by"] = "operator_gui"
+                elif verdict == "edit":
+                    edited = decision.get("argv") or decision.get("argv_or_code")
+                    if isinstance(edited, list) and edited and all(isinstance(c, list) for c in edited):
+                        argv_list = [[str(x) for x in c] for c in edited]   # operator-edited command
+                    approval_record["approved_by"] = "operator_gui_edited"
+                else:
+                    return _gate_result("declined", "Execution declined by operator (GUI).",
+                                        "approval_denied")
+            elif not approver_present:
                 # HALT pending -- do not auto-proceed, do not silently decline.
                 return _gate_result(
                     "pending_approval",
                     (f"Tier {tier} action requires human approval and no interactive "
                      f"approver is present (target={target_kind}); halted into "
-                     f"awaiting-approval state. Re-run attended, or set the explicit "
-                     f"lab dangerous opt-in for a scope-locked lab."),
+                     f"awaiting-approval state. Re-run attended, set the explicit lab "
+                     f"dangerous opt-in for a scope-locked lab, or use the GUI approval modal."),
                     "awaiting_human_approval",
                 )
-            label = "OPERATOR APPROVAL NEEDED" if approval_policy == "manual" else "APPROVAL GATE"
-            print(f"\n[{label}] Action: {defn.action_id} (tier {tier}, {defn.risk_level} risk, "
-                  f"target={target_kind})")
-            print(f"  Description: {defn.description}")
-            for c in argv_list:
-                print(f"  > {' '.join(c)}")
-            try:
-                resp = input("Approve execution? [y/N]: ").strip().lower()
-            except (KeyboardInterrupt, EOFError):
-                return _gate_result("declined", "Execution cancelled by operator interrupt.",
-                                    "approval_denied")
-            if resp not in ("y", "yes"):
-                return _gate_result("declined", "Execution declined by operator.",
-                                    "approval_denied")
-            approval_record["approved_by"] = "operator"
+            else:
+                label = "OPERATOR APPROVAL NEEDED" if approval_policy == "manual" else "APPROVAL GATE"
+                print(f"\n[{label}] Action: {defn.action_id} (tier {tier}, {defn.risk_level} risk, "
+                      f"target={target_kind})")
+                print(f"  Description: {defn.description}")
+                for c in argv_list:
+                    print(f"  > {' '.join(c)}")
+                try:
+                    resp = input("Approve execution? [y/N]: ").strip().lower()
+                except (KeyboardInterrupt, EOFError):
+                    return _gate_result("declined", "Execution cancelled by operator interrupt.",
+                                        "approval_denied")
+                if resp not in ("y", "yes"):
+                    return _gate_result("declined", "Execution declined by operator.",
+                                        "approval_denied")
+                approval_record["approved_by"] = "operator"
 
         # BLAST-RADIUS CAP (Part 2): bound per-action command volume + the run's
         # global volume BEFORE executing; cap the per-subprocess timeout.
@@ -902,8 +948,15 @@ class CommandExecutor:
                 limits=limits,
                 initial_global_count=self._global_request_count,
             )
-            proxy = EgressProxy(policy).start()
+            proxy = EgressProxy(policy)
+            # GUI live traffic inspector: forward the host's traffic callback + the
+            # current turn id into each (ephemeral, per-action) proxy so mediated
+            # requests stream to the cockpit tagged by turn.
+            proxy.traffic_callback = getattr(self, "traffic_callback", None)
+            proxy.set_turn(getattr(self, "current_turn_id", None))
+            proxy.start()
             sub_env.update(proxy.env_vars())
+            self._last_proxy = proxy          # expose stats()/recent_traffic() to the host
 
         cmd_results = []
         overall_status = "success"

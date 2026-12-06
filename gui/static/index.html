@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>ll-fintuning cockpit</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script defer src="https://unpkg.com/alpinejs@3.x.x/dist/cdn.min.js"></script>
+<style>body{background:#0b0f14;color:#d7e0ea} .mono{font-family:ui-monospace,Menlo,Consolas,monospace}</style>
+</head>
+<body class="min-h-screen" x-data="cockpit()" x-init="init()">
+<div class="max-w-[1600px] mx-auto p-3 grid grid-cols-12 gap-3">
+
+  <!-- header / HUD -->
+  <div class="col-span-12 flex items-center gap-4 bg-slate-900 rounded-xl p-3">
+    <div class="text-lg font-bold">🛰️ cockpit</div>
+    <div class="text-xs mono px-2 py-1 rounded" :class="degraded?'bg-amber-600':'bg-slate-700'" x-text="degraded?'DEGRADED (Ollama)':mode"></div>
+    <div class="text-xs mono">egress: <span x-text="(egress.action_requests||0)+'/'+(egress.max_requests||'?')"></span>
+      | global <span x-text="(egress.global_requests||0)+'/'+(egress.global_cap||'?')"></span>
+      | blocked <span x-text="egress.blocked||0"></span></div>
+    <div class="text-xs mono">spend: <span x-text="'$'+spend.toFixed(4)+' / '+calls+' calls'"></span></div>
+    <div class="flex-1"></div>
+    <button @click="stop()" class="bg-red-600 hover:bg-red-500 px-3 py-1 rounded font-bold text-sm">■ STOP NOW</button>
+  </div>
+
+  <!-- left: config + variables -->
+  <div class="col-span-3 space-y-3">
+    <div class="bg-slate-900 rounded-xl p-3 space-y-2 text-sm">
+      <div class="font-bold">Config</div>
+      <label class="block text-xs">Primary brain</label>
+      <select x-model="cfg.backend" class="w-full bg-slate-800 rounded p-1">
+        <option value="openrouter">OpenRouter</option><option value="ollama">Local Ollama</option>
+      </select>
+      <input x-model="cfg.model" placeholder="model id (e.g. deepseek/deepseek-v4.1-flash-1017)" class="w-full bg-slate-800 rounded p-1 mono text-xs"/>
+      <input x-model="cfg.openrouter_key" type="password" placeholder="OpenRouter key (masked, never logged)" class="w-full bg-slate-800 rounded p-1 mono text-xs"/>
+      <div class="text-[10px] text-slate-400">key: <span x-text="keyMasked||'(unset)'"></span></div>
+      <label class="block text-xs">Engagement</label>
+      <select x-model="cfg.engagement" class="w-full bg-slate-800 rounded p-1">
+        <option value="lab">Lab (auto-approve)</option><option value="real">Real (Tier-2 approval)</option>
+      </select>
+      <label class="block text-xs">On 429/402</label>
+      <select x-model="cfg.rate_limit_policy" class="w-full bg-slate-800 rounded p-1">
+        <option value="pause">Pause &amp; ask me</option><option value="switch_ollama">Switch to Ollama (degraded)</option>
+      </select>
+      <label class="block text-xs">Max steps</label>
+      <input x-model.number="cfg.max_steps" type="number" class="w-full bg-slate-800 rounded p-1"/>
+      <button @click="saveConfig()" class="w-full bg-sky-700 hover:bg-sky-600 rounded p-1">Save config</button>
+      <div class="flex gap-2 pt-1">
+        <input x-model="target" placeholder="lab URL" class="flex-1 bg-slate-800 rounded p-1 mono text-xs"/>
+        <button @click="start()" class="bg-emerald-700 hover:bg-emerald-600 rounded px-2">Start</button>
+      </div>
+    </div>
+
+    <div class="bg-slate-900 rounded-xl p-3 space-y-2 text-sm">
+      <div class="font-bold">Variables (session_auth)</div>
+      <div class="text-xs mono">cookies: <span x-text="JSON.stringify(vars.cookies||{})"></span></div>
+      <div class="text-xs mono">headers: <span x-text="JSON.stringify(vars.headers||{})"></span></div>
+      <input x-model="vars.oob_server" placeholder="PENTEST_OOB_SERVER" class="w-full bg-slate-800 rounded p-1 mono text-xs"/>
+      <button @click="setVar('oob_server', vars.oob_server)" class="w-full bg-slate-700 rounded p-1">Set OOB server</button>
+      <div class="flex gap-1">
+        <input x-model="cookieKV" placeholder='cookie k=v' class="flex-1 bg-slate-800 rounded p-1 mono text-xs"/>
+        <button @click="addCookie()" class="bg-slate-700 rounded px-2">+</button>
+      </div>
+    </div>
+
+    <div class="bg-slate-900 rounded-xl p-3 text-sm">
+      <div class="font-bold">Mode / palette</div>
+      <div class="flex flex-wrap gap-1 mt-1">
+        <template x-for="c in ['/auto','/manual','/hunt xxe','/hunt idor','/hunt ssrf','/run recon','/status']">
+          <button @click="send(c)" class="bg-slate-800 hover:bg-slate-700 rounded px-2 py-1 text-xs mono" x-text="c"></button>
+        </template>
+      </div>
+    </div>
+  </div>
+
+  <!-- center: chat / reasoning stream -->
+  <div class="col-span-5 bg-slate-900 rounded-xl p-3 flex flex-col" style="height:82vh">
+    <div class="font-bold mb-1">Assistant stream</div>
+    <div class="flex-1 overflow-auto space-y-1 text-xs mono" x-ref="stream">
+      <template x-for="e in stream" :key="e.seq">
+        <div class="border-l-2 pl-2" :class="{'border-sky-500':e.type=='content','border-fuchsia-500':e.type=='reasoning','border-amber-500':e.type=='prompt','border-emerald-500':e.type=='finding','border-slate-600':true}">
+          <span class="text-slate-500" x-text="e.type"></span>
+          <span x-text="e.text || JSON.stringify(e.result||e.reason||e.request||'')"></span>
+        </div>
+      </template>
+    </div>
+    <div class="flex gap-1 mt-2">
+      <input x-model="msg" @keydown.enter="send(msg); msg=''" placeholder="chat / natural language / /run &lt;tool&gt; / /status" class="flex-1 bg-slate-800 rounded p-1 mono text-xs"/>
+      <button @click="send(msg); msg=''" class="bg-sky-700 rounded px-3">Send</button>
+    </div>
+  </div>
+
+  <!-- right: live traffic -->
+  <div class="col-span-4 bg-slate-900 rounded-xl p-3 flex flex-col" style="height:82vh">
+    <div class="flex items-center gap-2 mb-1"><div class="font-bold">Live traffic</div>
+      <input x-model="trafFilter" placeholder="filter url/status" class="ml-auto bg-slate-800 rounded p-1 text-xs mono w-40"/></div>
+    <div class="flex-1 overflow-auto text-xs mono space-y-1">
+      <template x-for="t in filteredTraffic()" :key="t.seq">
+        <div class="bg-slate-800 rounded p-1">
+          <span class="text-emerald-400" x-text="t.method"></span>
+          <span x-text="t.status||''" class="text-amber-300"></span>
+          <span class="text-slate-500" x-text="'t'+(t.turn_id||'?')"></span>
+          <div class="truncate" x-text="t.url"></div>
+        </div>
+      </template>
+    </div>
+  </div>
+</div>
+
+<!-- Tier-2 approval modal -->
+<div x-show="approval" class="fixed inset-0 bg-black/70 flex items-center justify-center" style="display:none">
+  <div class="bg-slate-900 rounded-xl p-4 w-[700px] space-y-2">
+    <div class="font-bold text-amber-400">⚠ Tier-2 approval required (REAL target)</div>
+    <div class="text-xs mono" x-text="approval && (approval.request.action_id+' · tier '+approval.request.risk_tier+' · '+approval.request.target)"></div>
+    <textarea x-model="approvalArgv" class="w-full h-40 bg-slate-800 rounded p-2 mono text-xs"></textarea>
+    <div class="flex gap-2 justify-end">
+      <button @click="resolve('approve')" class="bg-emerald-700 rounded px-3 py-1">Approve</button>
+      <button @click="resolve('edit')" class="bg-sky-700 rounded px-3 py-1">Edit &amp; run</button>
+      <button @click="resolve('reject')" class="bg-red-700 rounded px-3 py-1">Reject</button>
+    </div>
+  </div>
+</div>
+
+<script>
+function cockpit(){return{
+  cfg:{backend:'openrouter',model:'',openrouter_key:'',engagement:'lab',rate_limit_policy:'pause',max_steps:25},
+  keyMasked:'', target:'', msg:'', mode:'manual', degraded:false, spend:0, calls:0,
+  stream:[], traffic:[], egress:{}, vars:{cookies:{},headers:{},oob_server:''},
+  approval:null, approvalArgv:'', trafFilter:'', cookieKV:'',
+  init(){ this.ws(); fetch('/api/config').then(r=>r.json()).then(c=>{this.keyMasked=c.openrouter_key_masked}); this.refreshVars(); },
+  ws(){ let s=new WebSocket((location.protocol=='https:'?'wss':'ws')+'://'+location.host+'/ws');
+    s.onmessage=(m)=>{let e=JSON.parse(m.data); this.onEvent(e);};
+    s.onclose=()=>setTimeout(()=>this.ws(),1500); },
+  onEvent(e){
+    if(e.type=='egress'){ this.egress=e.stats||{}; if(e.traffic) this.traffic=e.traffic; return; }
+    if(e.type=='traffic'){ this.traffic.push(e); return; }
+    if(e.type=='approval_request'){ this.approval=e; this.approvalArgv=JSON.stringify(e.request.argv_or_code,null,1); return; }
+    if(e.type=='approval_resolved'){ if(this.approval&&this.approval.req_id==e.req_id) this.approval=null; }
+    if(e.type=='degraded_banner'){ this.degraded=true; }
+    if(e.type=='content') this.calls++;
+    this.stream.push(e); if(this.stream.length>500) this.stream.shift();
+    this.$nextTick(()=>{let el=this.$refs.stream; if(el) el.scrollTop=el.scrollHeight;});
+  },
+  saveConfig(){ fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(this.cfg)})
+    .then(r=>r.json()).then(c=>{this.keyMasked=c.openrouter_key_masked; this.cfg.openrouter_key='';}); },
+  start(){ fetch('/api/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target:this.target})}); },
+  send(t){ if(!t)return; this.stream.push({seq:Date.now(),type:'operator',text:t}); fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:t})}); },
+  stop(){ fetch('/api/stop',{method:'POST'}); },
+  resolve(dec){ let body={req_id:this.approval.req_id,decision:dec}; if(dec=='edit'){try{body.argv=JSON.parse(this.approvalArgv)}catch(e){}}
+    fetch('/api/approve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}); this.approval=null; },
+  refreshVars(){ fetch('/api/variables').then(r=>r.json()).then(v=>{this.vars={cookies:v.cookies||{},headers:v.headers||{},oob_server:v.oob_server||''}}); },
+  setVar(n,v){ fetch('/api/variables',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:n,value:v})}).then(r=>r.json()).then(()=>this.refreshVars()); },
+  addCookie(){ let [k,...r]=this.cookieKV.split('='); if(!k)return; let c={...this.vars.cookies}; c[k.trim()]=r.join('=').trim(); this.setVar('cookies',c); this.cookieKV=''; },
+  filteredTraffic(){ let f=this.trafFilter.toLowerCase(); return this.traffic.filter(t=>!f||((t.url||'').toLowerCase().includes(f)||String(t.status||'').includes(f))).slice(-200); },
+}}
+</script>
+</body>
+</html>

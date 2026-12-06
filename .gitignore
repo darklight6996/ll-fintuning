@@ -46,3 +46,6 @@ models/
 logs/
 */logs/
 *.log
+
+# GUI Phase 1: operator's OpenRouter key store -- NEVER commit
+gui/.env
