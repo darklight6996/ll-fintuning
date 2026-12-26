@@ -2,27 +2,18 @@
 core package: merges root core/ with ll-finetuning/rag/core/ so that a single
 `core.X` import resolves regardless of which directory a given module physically
 lives in. Most modules (config, model_router, chat_assistant, llm_service,
-constrained_decoding, fact_parsing, session_manager, command_executor, ...) exist
+constrained_decoding, session_manager, command_executor, ...) exist
 ONLY under ll-finetuning/rag/core/ -- the __path__.append() below is what makes
 `from core.config import ...` etc. find them at all, and must stay.
 
-CLEANUP (2026-11-11): a handful of modules (scope, os_detector, tool_manager,
-agent_router, ai_planner, action_contract, investigation) used to exist as
-DIVERGED DUPLICATES in both directories. Since this package's own __path__ lists
-its own directory (repo-root core/) before the appended rag/core one, every
-ordinary `from core.X import Y` elsewhere in the codebase (agents/base_agent.py,
-main.py, every test) was ALREADY resolving to the repo-root copy -- confirmed by
-grepping every such import site. This file used to reach around that and pull
-Scope/OSInfo/ToolManager/AgentRouter from the OTHER (rag/core) copies instead via
-absolute `from rag.core.X import Y` imports, assigning them as core-package-level
-attributes (core.Scope, etc.) -- but nothing in the codebase ever consumed them
-that way (confirmed: no `from core import Scope`-style import exists anywhere),
-so those lines only had the effect of loading a second, stale copy of each class
-for no reason, and risked crashing this package's own import if the `rag` symlink
-ever failed to resolve (as it does on at least one Linux environment this project
-has been developed on). Switched to relative imports of the same repo-root files
-every other caller already uses, and the now-fully-unreferenced duplicate files
-under ll-finetuning/rag/core/ were deleted.
+Four root modules -- scope, os_detector, tool_manager, agent_router -- are thin
+re-exports of the real implementations in ll-finetuning/rag/core/. Edit the
+rag/core files, not the root ones. (`core.scope` and `rag.core.scope` therefore
+expose the same class objects.)
+
+ai_planner, action_contract, investigation, assistant_loop and egress_proxy live
+only in this directory. This directory comes first on __path__, so a module added
+here shadows a rag/core module of the same name: never create a second copy.
 """
 
 from pathlib import Path

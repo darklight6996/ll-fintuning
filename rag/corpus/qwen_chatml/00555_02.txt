@@ -1,2 +1,0 @@
-ities in APIs should feel somewhat familiar. The key distinction
-here is that you won't have the typical graphical user interface indicators

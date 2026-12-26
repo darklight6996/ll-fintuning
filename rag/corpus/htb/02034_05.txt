@@ -1,1 +1,0 @@
-unsafe ownership on homedir '/home/hish' gpg: failed to create

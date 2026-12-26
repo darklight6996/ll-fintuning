@@ -322,6 +322,7 @@ def run_lab(lab_url: str, lab_name: str = "", max_steps: int = 25, verbose: bool
             agent=agent, registry=registry, chat_assistant=ChatAssistant(role="planner"),
             advisor=_advisor, max_steps=max_steps,
             operator_io=_tty_operator_io if _sys.stdin.isatty() else None,
+            stop_on_first_proven=True,
         )
         result = loop.run(lab_url)
 

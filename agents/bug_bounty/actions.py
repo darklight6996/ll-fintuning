@@ -412,6 +412,17 @@ def build_bug_bounty_registry() -> ActionRegistry:
     registry.register(HTTP_PROBE, build_http_probe)
     from agents.common.browser_primitive import BROWSER_PROBE, build_browser_probe
     registry.register(BROWSER_PROBE, build_browser_probe)
+    # Deterministic typed engines (matching single_host_mode.py parity).
+    from agents.common.raw_http_authoring import RAW_HTTP, build_raw_http
+    registry.register(RAW_HTTP, build_raw_http)
+    from agents.common.browser_exec_authoring import BROWSER_EXEC, build_browser_exec
+    registry.register(BROWSER_EXEC, build_browser_exec)
+    from agents.common.race_authoring import RACE_PROBE, build_race_probe
+    registry.register(RACE_PROBE, build_race_probe)
+    from agents.common.xxe_authoring import XXE_PROBE, build_xxe_probe
+    registry.register(XXE_PROBE, build_xxe_probe)
+    from agents.common.ssrf_authoring import SSRF_PROBE, build_ssrf_probe
+    registry.register(SSRF_PROBE, build_ssrf_probe)
     # Breadth-first recon sweep (DNS/ports/TLS/tech/authsurface, parallel,
     # read-only coverage). Domain-wide engagement -> the full mode set.
     from agents.common.recon_primitive import RECON_SCAN, build_recon_scan

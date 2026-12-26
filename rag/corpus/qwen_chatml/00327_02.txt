@@ -1,3 +1,0 @@
-the source core can be obtained from
-https://github.com/santosomar/certspy.
-What Is Certificate Transparency?

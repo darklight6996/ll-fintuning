@@ -1,1 +1,0 @@
-s Google Vertex AI can help you build RAG

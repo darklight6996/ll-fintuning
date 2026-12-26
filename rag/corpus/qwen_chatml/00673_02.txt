@@ -1,1 +1,0 @@
-to intercept and respond to authentication attempts.** This works best in networks where LLMNR/NBNS are enabled (common in Windows environments).

@@ -1,2 +1,0 @@
-nspecting protocol anomalies
-  ```

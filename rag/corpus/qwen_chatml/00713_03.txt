@@ -1,3 +1,0 @@
-n 1999 20:14: 34 GMT
-Content-Type: text/HTML
-Content-Length: 87

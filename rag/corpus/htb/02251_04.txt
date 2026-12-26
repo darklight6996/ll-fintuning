@@ -1,1 +1,0 @@
-troubleshooting my reverse shell, that would have been an extra real headache.

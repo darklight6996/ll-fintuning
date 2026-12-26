@@ -1,1 +1,0 @@
-.sqlite3 that I could access above. I’ll show the general structure here, and call out the differences later. The database

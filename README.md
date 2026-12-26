@@ -4,7 +4,6 @@
 [![Architecture](https://img.shields.io/badge/Architecture-Autonomous%20AI%20Security%20Researcher-orange.svg)]()
 [![PyTorch](https://img.shields.io/badge/PyTorch-CUDA%2012.1-red.svg)](https://pytorch.org/)
 [![PEFT LoRA](https://img.shields.io/badge/PEFT-LoRA%20%2F%20QLoRA-green.svg)](https://github.com/huggingface/peft)
-[![Tests](https://img.shields.io/badge/Tests-110%2F118%20Passing%20(8%20skipped)-brightgreen.svg)]()
 [![License](https://img.shields.io/badge/license-MIT-purple.svg)](LICENSE)
 
 An enterprise-grade **Autonomous AI Security Assessment Framework**. Evolved from a workflow runner into a security reasoning system that discovers vulnerabilities through **observation → hypothesis → validation → finding** — with a 10-gate safety pipeline enforced on every action.
@@ -25,7 +24,7 @@ Layer 1: System Orchestrator (main.py)
           ▼
 Layer 2: Specialized Agent Classes (agents/)
    ▶ BaseAgent: lifecycle, approval gates, audit trails, Ctrl+C save/resume
-   ▶ BaseAgent.run_autonomous(): shared autonomous hunter loop for all agents
+   ▶ AssistantLoop (default) or BaseAgent.run_autonomous() (--legacy-planner)
    ▶ 9 Domain Agents: Bug Bounty, Red Team, Pentest, CTF, Mobile,
        Firewall Bypass, Security Research, Active Directory, Cloud Security
           ▼
@@ -35,7 +34,8 @@ Layer 3: Deterministic Phase Scripts (agents/<agent>/phases/)
           ▼
 Layer 4: AI Reasoning Consultant (ChatAssistant & RAG/YAML Stack)
    ▶ Consultant, NOT Driver: generates text, analysis, decisions — never executes
-   ▶ AIPlanner wraps ChatAssistant to emit structured JSON action proposals
+   ▶ AssistantLoop extracts tool calls from free-form reasoning;
+       AIPlanner (--legacy-planner) emits structured JSON action proposals
    ▶ All AI output validated by ActionRegistry before execution (Gate 1)
 ```
 
@@ -44,6 +44,13 @@ Layer 4: AI Reasoning Consultant (ChatAssistant & RAG/YAML Stack)
 ## 🤖 Autonomous Hunter Loop (`--autohunt`)
 
 The autonomous mode upgrades agents from sequential phase runners into reasoning systems that **select, execute, and chain actions** based on live evidence — with every action passing through 10 mandatory safety gates.
+
+### Two Planning Front-Ends
+
+- **Assistant mode (default)** — `core/assistant_loop.py`. The model reasons in free text and picks its own tests, tools and payloads. With an operator at the terminal it starts in **manual** mode; run headless, it starts **autonomous**. Steer it with `/auto`, `/manual`, `/stop`, `/status`, `/run <tool> [args]`, `/hunt <class>`, `/focus <endpoint>` and `/confirm [n]`. Anything it cannot prove is recorded as `identified-unproven`, with manual verification steps.
+- **Legacy planner (`--legacy-planner`)** — `core/ai_planner.py`. One strict-JSON action per step, with phase gating and the suspicion-before-firing gate.
+
+Both execute through the same `CommandExecutor` safety gates.
 
 ### Quick Start
 
@@ -176,18 +183,15 @@ pip install pydantic>=2.0
 ### 2. Run the Full Test Suite
 
 ```bash
-# Run the full suite (122 test functions across 16 files; a handful are skipped
-# automatically where they need a loaded LLM)
-pytest tests/ -v
+# Full suite (LLM/GPU tests are skipped by default)
+python -m pytest
 
-# Just the two original acceptance-criteria files (24 + 15 = 39 tests)
-pytest tests/test_autonomous_framework.py tests/test_multi_agent_framework.py -v
+# One file / one test
+python -m pytest tests/test_assistant_mode.py
+python -m pytest tests/<file>.py::<test_name>
 
-# Fast unit tests only (no GPU/LLM load)
-pytest tests/test_autonomous_framework.py -v
-
-# LLM-heavy regression suite (loads TinyLlama on GPU, ~3 min)
-pytest tests/test_multi_agent_framework.py -v
+# Include the LLM-heavy tests
+python -m pytest --runslow
 ```
 
 ### 3. Run the Evaluation Benchmark
@@ -221,7 +225,12 @@ options:
   --mode {manual,automated}
                         Execution mode
   --target TARGET       Target identifier (IP, domain, URL, CIDR)
-  --autohunt            Enable autonomous hunter loop (requires --agent and --target)
+  --autohunt            Launch the hunter loop (assistant mode by default)
+  --legacy-planner      Use the rigid step-by-step planner instead of assistant mode
+  --authorize-active    Authorize active testing
+  --authorize-network   Authorize actions with active network effects
+  --authorize-state-change
+                        Authorize state-changing / credential-access actions
 ```
 
 ### 5. Examples
@@ -238,6 +247,15 @@ python main.py --agent bug_bounty --mode automated --target target.corp
 
 # Resume an interrupted assessment
 python main.py --resume pentest_1730500000
+
+# One PortSwigger lab, without revealing the lab's identity to the model
+python run_portswigger_lab.py <lab_url> --blind
+
+# One authorized real target (stealth on, scanners off, human approval enforced)
+python run_target.py https://app.example.com/ --authorization-ref "<program / handle>" --in-scope app.example.com
+
+# Web cockpit on http://127.0.0.1:8787 (needs: pip install fastapi "uvicorn[standard]")
+python gui/server.py
 ```
 
 ---
@@ -275,22 +293,22 @@ ll-fintuning/
 ├── core/
 │   ├── action_contract.py           # ActionDefinition, AIActionProposal, ActionRegistry
 │   ├── investigation.py             # EvidenceStore, Observation, Hypothesis, Validation, Finding
-│   ├── ai_planner.py                # AIPlanner (structured JSON decisions)
-│   ├── command_executor.py          # 10-gate executor (shell=False, argv vectors)
-│   ├── session_manager.py           # State + EvidenceStore persistence
-│   ├── model_router.py              # CPU/GPU model selection + LoRA adapter loading
-│   └── ...
+│   ├── assistant_loop.py            # Default free-reasoning copilot
+│   ├── ai_planner.py                # Legacy planner (structured JSON decisions)
+│   ├── egress_proxy.py              # Allowlisting proxy for action traffic
+│   └── tools/                       # Detection runners (http, xxe, ssrf, race, browser, ...)
+├── gui/                             # Web cockpit (FastAPI + single static page)
 ├── eval/
-│   ├── scenarios/                   # 10 YAML benchmark scenarios
+│   ├── scenarios/                   # 13 YAML benchmark scenarios
 │   ├── run_benchmark.py             # Benchmark runner
 │   └── report_benchmark.py          # Markdown report generator
 ├── tests/
-│   ├── test_autonomous_framework.py # 12 autonomous-mode tests
-│   └── test_multi_agent_framework.py# 15 regression tests
+│   └── test_*.py                    # pytest suite
 ├── ll-finetuning/
-│   ├── rag/core/                    # Original RAG + LLM core (ChatAssistant, RAG engine)
-│   ├── scenarios/                   # 200+ YAML assessment playbooks
-│   ├── corpus/                      # OWASP, PortSwigger, textbook chunks
+│   ├── rag/core/                    # Merged into `core.*`: command_executor, scope,
+│   │                                #   session_manager, model_router, services/llm_service, ...
+│   ├── rag/scenarios/               # YAML assessment playbooks
+│   ├── rag/corpus/                  # OWASP, PortSwigger, textbook chunks
 │   └── SYSTEM_DOCUMENTATION.md     # Full architectural specification
 └── scripts/                         # One-time patch scripts (idempotent, kept for reference)
 ```
@@ -303,10 +321,11 @@ ll-fintuning/
 |--------|------------------------|---------|
 | `core/action_contract.py` | `ActionDefinition`, `AIActionProposal`, `ActionRegistry` | Typed action registry, proposal validation |
 | `core/investigation.py` | `EvidenceStore`, `Observation`, `Hypothesis`, `Validation`, `Finding` | Evidence chain enforcement |
-| `core/ai_planner.py` | `AIPlanner.decide_next()` | Wraps ChatAssistant → structured JSON decisions |
+| `core/assistant_loop.py` | `AssistantLoop` | Default free-reasoning, human-in-the-loop hunt loop |
+| `core/ai_planner.py` | `AIPlanner.decide_next()` | Legacy planner: wraps ChatAssistant → structured JSON decisions |
 | `core/command_executor.py` | `execute_action()`, `execute_command()` | 10-gate executor, shell=False always |
 | `core/session_manager.py` | `save_investigation_store()`, `load_investigation_store()`, `append_autonomous_history()` | Persistent state + evidence |
-| `agents/base_agent.py` | `BaseAgent.run_autonomous()` | Shared autonomous hunter loop |
+| `agents/base_agent.py` | `BaseAgent.run_autonomous()` | Legacy-planner hunter loop |
 | `agents/ctf/actions.py` | `build_ctf_registry()` | 10 CTF ActionDefinitions |
 | `agents/ctf/command_builders.py` | `build_*()` functions | Pure Python argv builders |
 | `agents/ctf/completion.py` | `verify_completion()`, `CTF_COMPLETION` | Framework-verified completion criteria |
@@ -315,25 +334,16 @@ ll-fintuning/
 
 ## 🧪 Test Coverage
 
-| Test Suite | Count | Covers |
-|------------|-------|--------|
-| `test_autonomous_framework.py` | 24 | Scope gates, policy gates, retry budget, evidence chain, completion criteria, injection safety, mode isolation |
-| `test_multi_agent_framework.py` | 15 | OS detection, agent instantiation, scope validation, command executor safety, AI reasoning points, audit trail (8 of these are skipped without a loaded LLM) |
-| `test_med3_json_extraction.py` | 12 | Planner JSON extraction: nested objects, markdown fences, annotation-stripping repairs |
-| `test_remediation_c1_decision_verbs.py` | 11 | `form_hypothesis` / `record_validation` / `record_finding` decision verbs, fabricated-id rejection |
-| `test_med4_target_kind.py` | 8 | Target-kind classification and `allowed_target_kinds` enforcement (Gate 2) |
-| `test_remediation_c1_c2_h1.py` | 7 | Retry-budget wiring, evidence promotion, per-agent completion verifier resolution |
-| `test_m1_constrained_decoding.py` | 7 | action_id-constrained decoding, including the post-closing-quote delimiter guard |
-| `test_resume_scope_persistence.py` | 5 | `--resume` round-trips the full `Scope`, not just the target |
-| `test_qwen_everywhere.py` | 5 | Qwen2.5-7B-Instruct + local LoRA adapter auto-discovery, 4-bit NF4 path |
-| `test_model_router_system_prompt.py` | 5 | System prompt threaded as the real chat-template system role, per model family |
-| `test_med5_path_hijack.py` | 5 | `path_hijack_validation` argv safety (no shell strings, no path/command injection) |
-| `test_min_new_tokens_floor.py` | 4 | `min_new_tokens` floor prevents premature EOS truncation of planner JSON |
-| `test_m2_planner_model_override.py` | 4 | Planner-role model override / fallback-to-default caching |
-| `test_exhausted_action_filtering.py` | 4 | Exhausted actions excluded from the planner's REGISTERED ACTIONS catalog |
-| `test_dynamic_output_example.py` | 4 | OUTPUT FORMAT example rebuilt from a real, non-exhausted action each call |
-| `test_med1_med2.py` | 2 | Consecutive-planner-failure abort, no-progress stall detector |
-| **Total** | **122 test functions across 16 files** | **Run with `pytest tests/ -v`; a handful are skipped automatically where they need a loaded LLM** |
+The suite lives in `tests/` and runs with `python -m pytest`. Tests that load a local LLM are marked `slow` and skipped unless `--runslow` is passed. Main areas:
+
+| Area | Example files |
+|------|---------------|
+| Assistant mode and GUI cockpit | `test_assistant_mode.py`, `test_gui_*.py` |
+| Safety gates, scope, risk tiers, egress | `test_autonomous_framework.py`, `test_risk_tier_gate.py`, `test_egress_boundary.py` |
+| Confirmation rigor and evidence chain | `test_confirmation_rigor.py`, `test_rigor_positive_signal.py`, `test_validation_rigor.py` |
+| Detection engines | `test_xxe_ssrf_engines.py`, `test_*_detection_engine.py`, `test_d2_oob.py` |
+| Legacy planner and prompts | `test_suspicion_gate.py`, `test_reason_then_format.py`, `test_med3_json_extraction.py` |
+| LLM backends | `test_llm_service_openrouter.py`, `test_qwen_everywhere.py` |
 
 ---
 
@@ -344,6 +354,18 @@ This framework and its underlying fine-tuned models are designed strictly for **
 ---
 
 ## 🤖 Model Configuration
+
+The backend is chosen from environment variables, in this order:
+
+| Priority | Backend | Enabled by | Model |
+|----------|---------|------------|-------|
+| 1 | OpenRouter | `OPENROUTER_API_KEY` (skipped when `LLM_BACKEND=ollama`) | `OPENROUTER_MODEL` (required) |
+| 2 | Ollama | `OLLAMA_BASE_URL` | `OLLAMA_MODEL` (default `qwen3.6:35b-a3b`) |
+| 3 | Local transformers | neither of the above | see below |
+
+Check the `[+] LLMService ready (...)` line at startup. The CPU fallback model is far too small for meaningful assessments.
+
+### Local transformers fallback
 
 | Setting | Value |
 |---------|-------|

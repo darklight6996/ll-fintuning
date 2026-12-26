@@ -1,9 +1,0 @@
-TECHNIQUE / QUESTION:
-Verify system uptime.
-
-CONTEXT:
-Availability monitoring.
-
-METHOD / ANSWER:
-Command: `uptime`
-Explanation: Confirms service stability.

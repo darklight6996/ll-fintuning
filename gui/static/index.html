@@ -199,12 +199,12 @@ function cockpit(){return{
   exportReport(fmt){ fetch('/api/export').then(r=>r.json()).then(o=>{ let data=(fmt=='md')?o.markdown:JSON.stringify(o.json,null,2); let blob=new Blob([data],{type:'text/plain'}); let a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='report.'+(fmt=='md'?'md':'json'); a.click(); }); },
   loadSessions(){ fetch('/api/sessions').then(r=>r.json()).then(d=>this.sessions=d.sessions||[]); },
   saveSession(){ fetch('/api/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})}).then(()=>this.loadSessions()); },
-  resume(){ if(!this.resumeId)return; fetch('/api/resume',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({session_id:this.resumeId})}).then(r=>r.json()).then(d=>{if(d.ok){this.target=d.state.target||this.target; this.refreshVars(); this.refreshFindings();}}); },
+  resume(){ if(!this.resumeId)return; fetch('/api/resume',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({session_id:this.resumeId})}).then(r=>r.json()).then(d=>{if(d.ok){this.target=d.state.target||this.target; this.loadTools(); this.refreshVars(); this.refreshFindings();}}); },
   ws(){ let s=new WebSocket((location.protocol=='https:'?'wss':'ws')+'://'+location.host+'/ws');
     s.onmessage=(m)=>{let e=JSON.parse(m.data); this.onEvent(e);};
     s.onclose=()=>setTimeout(()=>this.ws(),1500); },
   onEvent(e){
-    if(e.type=='egress'){ this.egress=e.stats||{}; if(e.traffic) this.traffic=e.traffic; return; } // accumulated list (authoritative)
+    if(e.type=='egress'){ this.egress=e.stats||{}; if(e.traffic) this.traffic=e.traffic; if(typeof e.loop_running==='boolean') this.mode=e.loop_running?'running':'idle'; return; } // accumulated list (authoritative)
     if(e.type=='traffic'){ return; }  // shown via the accumulated egress list -- do not double-push
     if(e.type=='usage'){ if(e.cost) this.spend+=(parseFloat(e.cost)||0); return; }
     if(e.type=='finding'){ this.refreshFindings(); }
@@ -217,7 +217,7 @@ function cockpit(){return{
   },
   saveConfig(){ fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(this.cfg)})
     .then(r=>r.json()).then(c=>{this.keyMasked=c.openrouter_key_masked; this.cfg.openrouter_key='';}); },
-  start(){ fetch('/api/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target:this.target})}); },
+  start(){ fetch('/api/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target:this.target})}).then(()=>this.loadTools()); },
   send(t){ if(!t)return; this.stream.push({seq:Date.now(),type:'operator',text:t}); fetch('/api/command',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:t})}); },
   stop(){ fetch('/api/stop',{method:'POST'}); },
   resolve(dec){ let body={req_id:this.approval.req_id,decision:dec}; if(dec=='edit'){try{body.argv=JSON.parse(this.approvalArgv)}catch(e){}}

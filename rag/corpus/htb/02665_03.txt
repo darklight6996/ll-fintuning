@@ -1,1 +1,0 @@
-age_size posts_slice = posts [ post_start : post_end ] else

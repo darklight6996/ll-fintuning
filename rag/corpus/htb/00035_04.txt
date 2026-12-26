@@ -1,1 +1,0 @@
-t an XSS to get the key, some mind-melting crypto, and a really fun hardware

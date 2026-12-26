@@ -95,8 +95,9 @@ class LLMService:
             #                        see the loud failure below).
             #   OPENROUTER_BASE_URL  default https://openrouter.ai/api/v1
             #   OPENROUTER_TIMEOUT   per-request seconds (default 120)
+            _preferred_backend = os.environ.get("LLM_BACKEND", "").strip().lower()
             _openrouter_key = os.environ.get("OPENROUTER_API_KEY")
-            if _openrouter_key:
+            if _openrouter_key and _preferred_backend not in ("ollama", "cpu", "gpu", "local"):
                 _openrouter_model = model_name_override or os.environ.get("OPENROUTER_MODEL")
                 if not _openrouter_model:
                     raise RuntimeError(

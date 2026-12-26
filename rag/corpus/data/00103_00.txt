@@ -1,9 +1,0 @@
-TECHNIQUE / QUESTION:
-How do you check Azure subscriptions and resources?
-
-CONTEXT:
-You have access to Azure CLI.
-
-METHOD / ANSWER:
-Command: `az account list`
-Purpose: Lists Azure subscriptions available.

@@ -20,10 +20,17 @@ the in-GUI approval modal; keys are never logged or committed.
 import asyncio
 import json
 import os
+import sys
 import threading
 import queue
 from pathlib import Path
 from typing import Any, Dict, Optional
+
+# `python gui/server.py` puts gui/ (not the repo root) on sys.path, so the lazy
+# `core.*` / `gui.*` imports below would fail once a hunt starts.
+_ROOT = str(Path(__file__).resolve().parent.parent)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
 _STATIC = Path(__file__).resolve().parent / "static"
 
@@ -98,10 +105,16 @@ class _Cockpit:
         for k in ("backend", "model", "engagement", "max_steps", "start_mode", "rate_limit_policy", "ollama_model"):
             if k in cfg:
                 self.config[k] = cfg[k]
-        if self.config.get("backend") == "openrouter" and self.config.get("model"):
-            os.environ["OPENROUTER_MODEL"] = str(self.config["model"])
-        elif self.config.get("backend") == "ollama" and self.config.get("ollama_model"):
-            os.environ["OLLAMA_MODEL"] = str(self.config["ollama_model"])
+        if self.config.get("backend") == "openrouter":
+            os.environ["LLM_BACKEND"] = "openrouter"
+            if self.config.get("model"):
+                os.environ["OPENROUTER_MODEL"] = str(self.config["model"])
+        elif self.config.get("backend") == "ollama":
+            os.environ["LLM_BACKEND"] = "ollama"
+            if self.config.get("ollama_model"):
+                os.environ["OLLAMA_MODEL"] = str(self.config["ollama_model"])
+            elif self.config.get("model"):
+                os.environ["OLLAMA_MODEL"] = str(self.config["model"])
         # BUG 6: invalidate the cached LLMService so the new provider/model/key takes
         # effect on the next Start instead of reusing the first run's cached model.
         try:
@@ -131,36 +144,17 @@ class _Cockpit:
         masked = (k[:6] + "…" + k[-4:]) if len(k) > 12 else ("set" if k else "")
         return {**self.config, "openrouter_key_masked": masked}
 
-    def start(self, target: str) -> Dict[str, Any]:
-        from core.scope import Scope
-        from core.investigation import EvidenceStore
+    def _start_loop_thread(self, target: str, gs: Any, agent: Any, evidence: Any,
+                           start_mode: Optional[str] = None) -> None:
+        """Start (or restart on resume) the AssistantLoop background thread."""
         from core.assistant_loop import AssistantLoop
         from core.chat_assistant import ChatAssistant
-        from core.session_manager import SessionManager
-        from agents.bug_bounty.agent import BugBountyAgent
-        from gui.session import GuiSession
         try:
             from core.technique_advisor import get_technique_advisor
             advisor = get_technique_advisor()
         except Exception:
             advisor = None
 
-        scope = build_scope(target, self.config.get("engagement", "lab"))
-        evidence = EvidenceStore()
-        gs = GuiSession(evidence_store=evidence,
-                        config={"rate_limit_policy": self.config.get("rate_limit_policy", "pause")})
-        self.session = gs
-        self.agent = BugBountyAgent(scope=scope, mode="automated", session_manager=SessionManager())
-        self.executor = self.agent.executor
-        self.executor.approval_callback = gs.approval_callback      # IN-GUI Tier-2 modal
-        self.executor.traffic_callback = gs.traffic_callback         # live traffic inspector
-        self.executor.process_callback = gs.register_process         # BUG 1: STOP NOW kills the active PID
-        gs.bind(self.agent, self.agent.get_action_registry(), target=target)   # tool palette / test-my-payload
-        gs.target = target
-        gs.session_id = self.agent.session_mgr.active_session_name or None
-
-        # Chat that emits reasoning + content + usage, and applies the 429/402
-        # policy instead of crashing the hunt (BUG 6 spend, BUG 7 policy).
         class _EmittingChat(ChatAssistant):
             def generate_raw(self, *a, **k):
                 try:
@@ -170,11 +164,11 @@ class _Cockpit:
                     if decision is None:
                         raise
                     if decision == "switch_ollama":
-                        os.environ.pop("OPENROUTER_API_KEY", None)
+                        os.environ["LLM_BACKEND"] = "ollama"
                         from core.services.llm_service import reset_llm_service
                         reset_llm_service()
-                        self._router = None        # best-effort re-resolve to Ollama next call
-                    return ""                       # pause/switch -> empty turn, loop idle-pauses
+                        self._router = None
+                    return ""
                 try:
                     router = self._get_llm_router()
                     gs.emit_reasoning(getattr(router, "last_reasoning", None))
@@ -188,38 +182,78 @@ class _Cockpit:
                 return out
 
         _STOP_SENTINEL = "__GUI_STOP__"
+        self._stop_sentinel = _STOP_SENTINEL
+        cmd_q = self.cmd_queue
 
         def _operator_io(prompt_text: str):
             gs._emit("prompt", text=prompt_text)
             try:
-                reply = self.cmd_queue.get(timeout=float(self.config.get("operator_timeout", 300)))
+                reply = cmd_q.get(timeout=float(self.config.get("operator_timeout", 300)))
             except queue.Empty:
                 return None
             return "/stop" if reply == _STOP_SENTINEL else reply
 
-        self._stop_sentinel = _STOP_SENTINEL
-        loop = AssistantLoop(agent=self.agent, registry=self.agent.get_action_registry(),
+        loop = AssistantLoop(agent=agent, registry=agent.get_action_registry(),
                              chat_assistant=_EmittingChat(role="planner"), advisor=advisor,
                              max_steps=int(self.config.get("max_steps", 25)),
                              operator_io=_operator_io,
-                             start_mode=self.config.get("start_mode", "manual"),
+                             start_mode=start_mode or self.config.get("start_mode", "manual"),
                              evidence_store=evidence, event_emitter=gs._emit,
-                             stop_check=lambda: gs.stopped)
+                             stop_check=lambda: gs.stopped,
+                             stop_on_first_proven=(self.config.get("engagement", "lab") == "lab"))
 
         def _run():
             try:
                 result = loop.run(target)
-                gs.ingest_result(result)      # pull identified-unproven (+ runbooks) into findings
+                gs.ingest_result(result)
                 gs.emit_finding(result={k: v for k, v in result.items() if k != "transcript"})
                 gs._emit("done", result={k: v for k, v in result.items() if k != "transcript"})
                 if gs.session_id:
-                    gs.save(gs.session_id)     # persist so a refresh/restart resumes the hunt
+                    gs.save(gs.session_id)
             except Exception as exc:
                 gs._emit("error", error=f"{type(exc).__name__}: {exc}")
 
         self.loop_thread = threading.Thread(target=_run, daemon=True)
         self.loop_thread.start()
-        return {"started": True, "target": target, "engagement": scope.engagement_kind}
+
+    def is_running(self) -> bool:
+        return bool(self.loop_thread is not None and self.loop_thread.is_alive())
+
+    def start(self, target: str) -> Dict[str, Any]:
+        from core.investigation import EvidenceStore
+        from core.session_manager import SessionManager
+        from agents.bug_bounty.agent import BugBountyAgent
+        from gui.session import GuiSession
+
+        # Fix #10: stop any prior live hunt and allocate a fresh cmd_queue so
+        # overlapping threads never compete on stale commands.
+        if self.loop_thread is not None and self.loop_thread.is_alive():
+            if self.session is not None:
+                self.session.stop()
+            try:
+                self.cmd_queue.put(getattr(self, "_stop_sentinel", "__GUI_STOP__"))
+            except Exception:
+                pass
+            self.loop_thread.join(timeout=2.0)
+        self.cmd_queue = queue.Queue()
+
+        scope = build_scope(target, self.config.get("engagement", "lab"))
+        evidence = EvidenceStore()
+        gs = GuiSession(evidence_store=evidence,
+                        config={"rate_limit_policy": self.config.get("rate_limit_policy", "pause")})
+        self.session = gs
+        self.agent = BugBountyAgent(scope=scope, mode="automated", session_manager=SessionManager())
+        self.executor = self.agent.executor
+        self.executor.approval_callback = gs.approval_callback
+        self.executor.traffic_callback = gs.traffic_callback
+        self.executor.process_callback = gs.register_process
+        gs.bind(self.agent, self.agent.get_action_registry(), target=target)
+        gs.target = target
+        gs.session_id = self.agent.session_mgr.active_session_name or None
+
+        self._start_loop_thread(target, gs, self.agent, evidence)
+        return {"started": True, "target": target, "engagement": scope.engagement_kind,
+                "loop_running": self.is_running()}
 
     def egress_stats(self) -> Dict[str, Any]:
         px = getattr(self.executor, "_last_proxy", None) if self.executor else None
@@ -232,7 +266,7 @@ class _Cockpit:
         # BUG 5: traffic ACCUMULATES on the session across every (ephemeral) proxy,
         # never overwritten per-action.
         traffic = self.session.recent_traffic(300) if self.session else []
-        return {"stats": stats, "traffic": traffic}
+        return {"stats": stats, "traffic": traffic, "loop_running": self.is_running()}
 
 
 COCKPIT = _Cockpit()
@@ -398,7 +432,17 @@ def _build_app():
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
         target = gs.target or ""
+        restarted_loop = False
         if target:
+            if COCKPIT.loop_thread is not None and COCKPIT.loop_thread.is_alive():
+                if COCKPIT.session is not None:
+                    COCKPIT.session.stop()
+                try:
+                    COCKPIT.cmd_queue.put(getattr(COCKPIT, "_stop_sentinel", "__GUI_STOP__"))
+                except Exception:
+                    pass
+                COCKPIT.loop_thread.join(timeout=2.0)
+            COCKPIT.cmd_queue = queue.Queue()
             scope = build_scope(target, gs.config.get("engagement", "lab"))
             agent = BugBountyAgent(scope=scope, mode="automated", session_manager=SessionManager())
             agent.executor.approval_callback = gs.approval_callback
@@ -407,9 +451,11 @@ def _build_app():
             gs.bind(agent, agent.get_action_registry(), target=target)
             COCKPIT.agent = agent
             COCKPIT.executor = agent.executor
+            COCKPIT._start_loop_thread(target, gs, agent, evidence, start_mode="manual")
+            restarted_loop = True
         COCKPIT.session = gs
         return JSONResponse({"ok": True, "state": {k: v for k, v in state.items() if k != "events"},
-                             "rebound": bool(target)})
+                             "rebound": bool(target), "loop_running": restarted_loop})
 
     @app.websocket("/ws")
     async def ws(sock: WebSocket):

@@ -61,6 +61,22 @@ class GuiSession:
 
     def _emit(self, etype: str, **data: Any) -> Dict[str, Any]:
         with self._lock:
+            # Keep identified-unproven items live in the Findings panel mid-hunt
+            # (not only after loop.run() finishes via ingest_result()).
+            if etype == "finding" and data.get("strength") == "identified-unproven":
+                item = {
+                    "vuln_class": str(data.get("vuln_class") or ""),
+                    "summary": str(data.get("summary") or data.get("title") or ""),
+                    "limitation": str(data.get("limitation") or data.get("evidence") or ""),
+                    "manual_steps": str(data.get("manual_steps") or ""),
+                    "runbook": data.get("runbook") or {},
+                    "operator_confirmed": bool(data.get("operator_confirmed", False)),
+                }
+                if not any(
+                    u.get("vuln_class") == item["vuln_class"] and u.get("summary") == item["summary"]
+                    for u in self._unproven_items
+                ):
+                    self._unproven_items.append(item)
             self._evseq += 1
             ev = {"seq": self._evseq, "ts": time.time(), "type": etype}
             ev.update(data)
@@ -310,7 +326,11 @@ class GuiSession:
         """Pull the assistant loop's identified-unproven items (with runbooks) into
         the workbench's findings view (proven findings come from the EvidenceStore)."""
         for it in (result or {}).get("identified_unproven", []) or []:
-            self._unproven_items.append(it)
+            if not any(
+                u.get("vuln_class") == it.get("vuln_class") and u.get("summary") == it.get("summary")
+                for u in self._unproven_items
+            ):
+                self._unproven_items.append(it)
 
     def findings(self) -> Dict[str, Any]:
         proven, leads = [], []

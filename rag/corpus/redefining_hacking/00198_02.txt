@@ -1,1 +1,0 @@
-isset($_GET['cmd'])) {

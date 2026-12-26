@@ -1,2 +1,0 @@
-ate results, especially for complex
-queries. Hybrid search can handle both simple queries

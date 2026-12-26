@@ -124,7 +124,7 @@ class AIActionProposal(BaseModel):
 # whole-surface sweep is genuine waste, not "a different endpoint".
 DYNAMIC_PROBE_ACTIONS = frozenset({
     "self_script", "http_probe", "raw_http", "browser_exec",
-    "race_probe", "xxe_probe", "ssrf_probe",
+    "race_probe", "xxe_probe", "ssrf_probe", "endpoint_discovery",
 })
 
 # Per-(action, endpoint/param) retry cap for dynamic probes. Deliberately higher

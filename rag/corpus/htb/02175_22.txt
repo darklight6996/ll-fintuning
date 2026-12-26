@@ -1,1 +1,0 @@
-charlie/.ssh/ home/charlie/.ssh/id_rsa home/charlie/.ssh/id_rsa.pub

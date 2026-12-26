@@ -1,1 +1,0 @@
-ybrid search can handle both simple queries

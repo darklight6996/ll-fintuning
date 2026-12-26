@@ -1,1 +1,0 @@
-Consider the security implications of successful authentication.

@@ -1,1 +1,0 @@
-o -> getPathname (); $res = $conn -> query ( 'SELECT email FROM users' ); while (

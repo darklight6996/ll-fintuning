@@ -32,6 +32,7 @@ available on demand, never mandatory. The executor's gates still fire.
 """
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
@@ -259,13 +260,30 @@ class AssistantLoop:
     executor, blind scrub, and confirmation rigor."""
 
     IDLE_PAUSE_TURNS = 2
-    _TRANSCRIPT_CHARS = 9000
+    # Transcript retention floor (chars). The ACTUAL budget scales with the active
+    # backend's context window (see _transcript_budget) -- DC-2 made the legacy
+    # planner context-aware; assistant mode now inherits the same policy so an
+    # OpenRouter/Nemotron 128K-window run no longer loses its early recon/
+    # observations to a fixed byte cut. 24000 is only the small-context floor
+    # (already well above the old fixed 9000).
+    _TRANSCRIPT_FLOOR_CHARS = 24000
+    # When the transcript overflows the budget, keep this fraction from the HEAD
+    # (the initial target model + first recon) and the rest from the recent TAIL.
+    _TRANSCRIPT_HEAD_FRACTION = 0.25
+    # Large-context default when OpenRouter is the backend and no *_NUM_CTX is set
+    # (mirrors core/ai_planner._OPENROUTER_DEFAULT_NUM_CTX).
+    _OPENROUTER_DEFAULT_NUM_CTX = 131072
+    # Per-result tool-output floor (chars) fed back to the model. Far above the old
+    # flat 1500 so a real HTML page / JS bundle / HTTP body shows its endpoints and
+    # params; overridable via PENTEST_ASSISTANT_SNIPPET_CHARS, kept head+tail.
+    _SNIPPET_FLOOR_CHARS = 8000
 
     def __init__(self, agent, registry, chat_assistant, advisor=None,
                  max_steps: int = 25, operator_io: Optional[Callable[[str], Optional[str]]] = None,
                  start_mode: str = "manual", evidence_store: Any = None,
                  event_emitter: Optional[Callable[..., Any]] = None,
-                 stop_check: Optional[Callable[[], bool]] = None):
+                 stop_check: Optional[Callable[[], bool]] = None,
+                 stop_on_first_proven: Optional[bool] = None):
         self.agent = agent
         self.registry = registry
         self.chat = chat_assistant
@@ -277,6 +295,12 @@ class AssistantLoop:
         self._leads = 0
         self._unproven: List[Dict[str, Any]] = []
         self._obs_count = 0
+        self._pending_action: Optional[AssistantAction] = None
+        if stop_on_first_proven is None:
+            ekind = getattr(getattr(agent, "scope", None), "engagement_kind", "real")
+            self.stop_on_first_proven = (ekind == "lab")
+        else:
+            self.stop_on_first_proven = bool(stop_on_first_proven)
         # Operator control surface (Part 9). Default MANUAL on start; the operator
         # flips to AUTONOMOUS at will. A headless run (no operator_io) starts
         # autonomous so unattended benchmarks still proceed.
@@ -315,10 +339,120 @@ class AssistantLoop:
         return (f"[knowledge for '{topic}']\n{text}" if text.strip()
                 else f"[knowledge_lookup '{topic}': no matching methodology found]")
 
+    # -- render budgets (backend/context-aware; inherits DC-2's policy) ----
+
+    def _backend_is_openrouter(self) -> bool:
+        """True when OpenRouter is the active backend (authoritative: the live
+        chat_assistant's resolved backend; falls back to OPENROUTER_API_KEY)."""
+        try:
+            svc = self.chat._get_llm_router()
+            backend = getattr(svc, "_backend", None) or getattr(svc, "mode", None)
+            if backend:
+                return str(backend).lower() == "openrouter"
+        except Exception:
+            pass
+        return bool(os.environ.get("OPENROUTER_API_KEY"))
+
+    def _context_tokens(self) -> int:
+        """Context window of the ACTIVE backend, in tokens -- the SAME resolution
+        order DC-2 wired for the legacy planner (PLANNER_NUM_CTX > OPENROUTER_NUM_CTX
+        > large OpenRouter default > OLLAMA_NUM_CTX), so assistant mode is no longer
+        capped at a fixed byte count."""
+        def _as_int(name):
+            v = os.environ.get(name)
+            if v:
+                try:
+                    return max(2048, int(v))
+                except (TypeError, ValueError):
+                    return None
+            return None
+        explicit = _as_int("PLANNER_NUM_CTX")
+        if explicit is not None:
+            return explicit
+        if self._backend_is_openrouter():
+            return _as_int("OPENROUTER_NUM_CTX") or self._OPENROUTER_DEFAULT_NUM_CTX
+        override = _as_int("OPENROUTER_NUM_CTX")
+        if override is not None:
+            return override
+        try:
+            return max(2048, int(os.environ.get("OLLAMA_NUM_CTX", "16384")))
+        except (TypeError, ValueError):
+            return 16384
+
+    def _transcript_budget(self) -> int:
+        """Chars of transcript to retain: ~half the window (x4 chars/token) for the
+        transcript, the rest reserved for the system prompt + engine schema + the
+        model's own output; floored so a small-context run still keeps plenty."""
+        return max(self._TRANSCRIPT_FLOOR_CHARS, int(self._context_tokens() * 0.5) * 4)
+
+    def _snippet_budget(self) -> int:
+        """Per-result tool-output budget. PENTEST_ASSISTANT_SNIPPET_CHARS overrides;
+        else scales with the context window, floored at _SNIPPET_FLOOR_CHARS."""
+        env = os.environ.get("PENTEST_ASSISTANT_SNIPPET_CHARS")
+        if env:
+            try:
+                return max(1000, int(env))
+            except (TypeError, ValueError):
+                pass
+        return max(self._SNIPPET_FLOOR_CHARS, self._transcript_budget() // 8)
+
+    @staticmethod
+    def _clip_head_tail(text: str, budget: int, head_fraction: float = 0.3) -> str:
+        """Clip to `budget` chars keeping BOTH the head and the tail (so the most
+        information-dense ends -- a page's top AND bottom -- both survive) with a
+        truthful omission marker. Full content stays in the EvidenceStore/history."""
+        if not text or budget <= 0 or len(text) <= budget:
+            return text
+        head_n = max(0, int(budget * head_fraction))
+        tail_n = max(0, budget - head_n)
+        omitted = len(text) - head_n - tail_n
+        if omitted <= 0:
+            return text
+        marker = f"\n...[{omitted} chars omitted -- full content retained in the EvidenceStore]...\n"
+        return text[:head_n] + marker + (text[-tail_n:] if tail_n else "")
+
+    def _render_engine_schema(self) -> str:
+        """Render each registered engine's REAL parameter schema (reusing
+        registry.to_prompt_schema -- the same source the GUI /api/tools uses) so the
+        model stops guessing field names and wasting turns on Gate-1 rejections."""
+        try:
+            catalog = self.registry.to_prompt_schema()
+        except Exception:
+            return ""
+        lines = []
+        for item in catalog:
+            aid = item.get("action_id")
+            if not aid:
+                continue
+            props = item.get("parameters_schema", {}) or {}
+            required = set(item.get("required_params", []) or [])
+            req, opt = [], []
+            for name, spec in props.items():
+                t = spec.get("type") if isinstance(spec, dict) else None
+                if not t and isinstance(spec, dict) and isinstance(spec.get("anyOf"), list):
+                    t = "/".join(str(x.get("type", "")) for x in spec["anyOf"] if x.get("type"))
+                tok = f"{name}:{t or 'any'}"
+                (req if name in required else opt).append(tok)
+            parts = []
+            if req:
+                parts.append("required " + ", ".join(req))
+            if opt:
+                parts.append("optional " + ", ".join(opt))
+            lines.append(f"  {aid}({'; '.join(parts) if parts else 'no params'})")
+        if not lines:
+            return ""
+        return ("\n\nENGINE PARAMETERS (use these EXACT field names -- Gate 1 rejects unknown "
+                "fields; omit params you don't need):\n" + "\n".join(lines))
+
+    def _system_prompt(self) -> str:
+        """Base copilot prompt + the live engine parameter schema (fix #4)."""
+        return _ASSISTANT_SYSTEM_PROMPT + self._render_engine_schema()
+
     # -- prompt -----------------------------------------------------------
 
     def _build_prompt(self, target: str) -> str:
-        tail = "\n".join(self._transcript)[-self._TRANSCRIPT_CHARS:]
+        tail = self._clip_head_tail(
+            "\n".join(self._transcript), self._transcript_budget(), self._TRANSCRIPT_HEAD_FRACTION)
         proven_note = (f"\nPROVEN so far: {self._proven}. " if self._proven else "")
         directives = []
         if self.hunt_class:
@@ -384,7 +518,7 @@ class AssistantLoop:
                 stdout = self.agent._scrub_lab_markers(stdout)
                 stderr = self.agent._scrub_lab_markers(stderr)
             self._obs_count += 1
-            snippet = (stdout or stderr)[:1500]
+            snippet = self._clip_head_tail(stdout or stderr, self._snippet_budget(), 0.5)
             pieces.append(snippet)
         return f"[{action.action_id} -> success]\n" + "\n".join(p for p in pieces if p)
 
@@ -459,7 +593,10 @@ class AssistantLoop:
         }
         self._unproven.append(item)
         self._event("finding", strength="identified-unproven", vuln_class=item["vuln_class"],
-                    title=item["summary"], severity="info", evidence=item["limitation"], runbook=runbook)
+                    title=item["summary"], severity="info", evidence=item["limitation"],
+                    summary=item["summary"], limitation=item["limitation"],
+                    manual_steps=item["manual_steps"], runbook=runbook,
+                    operator_confirmed=False)
         idx = len(self._unproven)
         lines = [f"[IDENTIFIED-UNPROVEN #{idx} -- follow these steps to confirm] "
                  f"{item['vuln_class']}: {item['summary']}",
@@ -519,6 +656,36 @@ class AssistantLoop:
                 f"{' | hunt=' + self.hunt_class if self.hunt_class else ''} | "
                 f"proven={self._proven} leads={self._leads} unproven={len(self._unproven)}")
 
+    def _parse_run_args(self, args: str, default_target: str) -> Dict[str, Any]:
+        """Parse `/run <tool> <args>` into engine parameters.
+        Supports: empty (uses focus/target), JSON object, full URL, /path, or key=value pairs."""
+        raw = (args or "").strip()
+        base_target = self.focus or default_target
+        if not raw:
+            return {"target": base_target}
+        if raw.startswith("{"):
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    parsed.setdefault("target", base_target)
+                    return parsed
+            except Exception:
+                pass
+        if raw.startswith(("http://", "https://")):
+            return {"target": raw.split()[0]}
+        if raw.startswith("/"):
+            from urllib.parse import urljoin
+            path_tok = raw.split()[0]
+            return {"target": urljoin(default_target.rstrip("/") + "/", path_tok.lstrip("/"))}
+        params: Dict[str, Any] = {}
+        for tok in raw.split():
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                if k.strip():
+                    params[k.strip()] = v.strip()
+        params.setdefault("target", base_target)
+        return params
+
     def _dispatch_command(self, cmd: "OperatorCommand", target: str) -> str:
         """Apply one operator command. Returns a control token:
         'stop' | 'proven' | 'continue'. Shared by MANUAL turns and the AUTONOMOUS
@@ -553,9 +720,21 @@ class AssistantLoop:
             return "continue"
         if cmd.intent == "run":
             if not cmd.tool:
+                # Bare `/run` executes the last action proposed by the assistant in manual mode.
+                if self._pending_action is not None:
+                    pending = self._pending_action
+                    self._pending_action = None
+                    if pending.kind == "engine":
+                        self._transcript.append(f"[operator /run -> executing proposed {pending.action_id}]")
+                        self._transcript.append(self._run_engine(pending))
+                        return "continue"
+                    if pending.kind == "knowledge_lookup":
+                        self._transcript.append(self._serve_knowledge(pending.topic))
+                        return "continue"
                 self._transcript.append(f"[operator /run] unknown tool in: {cmd.text!r}")
                 return "continue"
-            params: Dict[str, Any] = {"target": self.focus or target}
+            self._pending_action = None
+            params = self._parse_run_args(cmd.args, target)
             action = AssistantAction(kind="engine", action_id=cmd.tool, parameters=params)
             self._transcript.append(f"[operator /run {cmd.tool} {cmd.args}]".rstrip())
             self._transcript.append(self._run_engine(action))
@@ -564,17 +743,21 @@ class AssistantLoop:
         # the model's reasoning/suggestion and let the operator decide (/run, /auto).
         self._transcript.append(f"\n--- operator ---\n{cmd.text}")
         raw = self.chat.generate_raw(prompt=self._build_prompt(target), max_new_tokens=2048,
-                                     system_prompt=_ASSISTANT_SYSTEM_PROMPT) or ""
+                                     system_prompt=self._system_prompt()) or ""
         self._transcript.append(f"\n--- assistant (advisory) ---\n{raw.strip() or '(no content)'}")
-        if extract_actions(raw):
+        proposed = extract_actions(raw)
+        if proposed:
+            self._pending_action = proposed[0]
             self._transcript.append("[manual mode: the assistant proposed an action -- "
                                     "type /run to execute it, or /auto to let it act on its own]")
+        else:
+            self._pending_action = None
         return "continue"
 
     def _autonomous_turn(self, target: str, idle: int) -> "tuple[Optional[str], int]":
         """One free-reasoning turn. Returns (terminal_status_or_None, new_idle)."""
         raw = self.chat.generate_raw(prompt=self._build_prompt(target), max_new_tokens=3072,
-                                     system_prompt=_ASSISTANT_SYSTEM_PROMPT) or ""
+                                     system_prompt=self._system_prompt()) or ""
         try:
             reasoning = getattr(self.chat._get_llm_router(), "last_reasoning", None)
         except Exception:
@@ -602,17 +785,25 @@ class AssistantLoop:
             return (None, idle)
 
         idle = 0
-        action = actions[0]
-        if action.kind == "knowledge_lookup":
-            self._transcript.append(self._serve_knowledge(action.topic))
-        elif action.kind == "engine":
-            self._transcript.append(self._run_engine(action))
-        elif action.kind == "record_finding":
-            self._transcript.append(self._record_finding(action.payload))
-            if self._proven > 0:
-                return ("proven", idle)
-        elif action.kind == "record_unproven":
-            self._transcript.append(self._record_unproven(action.payload))
+        # Fix #3: execute EVERY action the model proposed this turn, not just the
+        # first. Each engine action still routes through the SAME gated executor
+        # (self._run_engine -> CommandExecutor.execute_action): scope-lock, egress
+        # allowlist, blast-radius caps and -- on a real target -- Tier-2 human
+        # approval all fire per action exactly as for one. Multi-action is NOT a
+        # gate bypass; nothing here loosens a gate (see work.md). A proposal that
+        # mixes ask_operator with others is handled by the pause branch above, so by
+        # here no action is an ask_operator.
+        for action in actions:
+            if action.kind == "knowledge_lookup":
+                self._transcript.append(self._serve_knowledge(action.topic))
+            elif action.kind == "engine":
+                self._transcript.append(self._run_engine(action))
+            elif action.kind == "record_finding":
+                self._transcript.append(self._record_finding(action.payload))
+                if self.stop_on_first_proven and self._proven > 0:
+                    return ("proven", idle)
+            elif action.kind == "record_unproven":
+                self._transcript.append(self._record_unproven(action.payload))
         return (None, idle)
 
     # -- main loop --------------------------------------------------------

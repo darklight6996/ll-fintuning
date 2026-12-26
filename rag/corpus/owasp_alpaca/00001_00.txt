@@ -1,7 +1,0 @@
-TECHNIQUE / QUESTION:
-Describe the steps or process outlined in the following text: (Context: from Document)
-
-CONTEXT:
-Source: Unknown
-Section: General
-Pages: N/A

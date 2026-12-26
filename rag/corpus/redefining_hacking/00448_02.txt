@@ -1,3 +1,0 @@
-e initial menu that
-Recon-ng starts with.
-Example 9-18 Starting Recon-ng

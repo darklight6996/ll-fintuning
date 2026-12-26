@@ -190,6 +190,17 @@ def run(target, method, control_body, attack_body, content_type, expect_marker, 
                "evidence": f"attack request exception: {exc}"})
         return
 
+    attack_err = _looks_like_parser_error(attack_resp.text)
+    if attack_err:
+        _emit({"confirmed": False, "vuln_class": "xxe", "severity": "low",
+               "summary": (f"Attack request hit an XML-parser error ({attack_err!r}) while the control "
+                           "succeeded. If it is a syntax error (e.g. <!DOCTYPE> placed before <?xml>), "
+                           "fix the XML declaration order and retry; if entities/DOCTYPE are disallowed, "
+                           "consider oob=true or a different injection vector."),
+               "evidence": f"attack_status={attack_resp.status_code}, parser_error={attack_err!r}: "
+                           f"{attack_resp.text[:300]!r}"})
+        return
+
     if not expect_marker:
         _emit({"confirmed": False, "vuln_class": "xxe", "severity": "low",
                "summary": ("No expect_marker given -- this engine only proves XXE via an IN-BAND content "
@@ -214,7 +225,9 @@ def run(target, method, control_body, attack_body, content_type, expect_marker, 
     _emit({"confirmed": False, "vuln_class": "xxe", "severity": "low",
            "summary": "No entity resolution evidence: expect_marker did not appear in the attack response "
                        "(or appeared in both, which proves nothing).",
-           "evidence": f"marker_in_attack={marker_in_attack}, marker_in_control={marker_in_control}"})
+           "evidence": (f"marker_in_attack={marker_in_attack}, marker_in_control={marker_in_control}, "
+                        f"attack_status={attack_resp.status_code}, "
+                        f"attack_excerpt={attack_resp.text[:300]!r}")})
 
 
 def main(argv=None):

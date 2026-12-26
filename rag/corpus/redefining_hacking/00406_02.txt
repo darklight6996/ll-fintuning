@@ -1,2 +1,0 @@
-Nmap Scripting
-Engine (NSE).
