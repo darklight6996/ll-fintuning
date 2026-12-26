@@ -40,6 +40,12 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
 from core.assistant_memory import ProbeLedger
+from core.assistant_recon import (
+    build_planner_queue,
+    build_sitemap,
+    render_planner_queue,
+    render_sitemap,
+)
 
 # Engine/tool action_ids the forgiving extractor recognizes from prose (the
 # registry's Gate 1 remains authoritative -- an unknown id is simply rejected
@@ -285,6 +291,10 @@ class AssistantLoop:
     # (not inside) the transcript so the transcript floor/head-fraction logic is
     # untouched. Overridable via PENTEST_PROBE_MEMORY_CHARS.
     _PROBE_MEMORY_CHARS = 2000
+    # Task 3: char budgets for the recon pre-pass's SITE MAP + PLANNER QUEUE blocks,
+    # also injected alongside (never inside) the transcript.
+    _SITEMAP_CHARS = 1500
+    _PLANNER_QUEUE_CHARS = 1200
 
     def __init__(self, agent, registry, chat_assistant, advisor=None,
                  max_steps: int = 25, operator_io: Optional[Callable[[str], Optional[str]]] = None,
@@ -307,6 +317,9 @@ class AssistantLoop:
         # transcript. Fed read-only from already-scrubbed observations; holds no
         # authority over findings and touches no gate (see core/assistant_memory.py).
         self._probes = ProbeLedger()
+        # Task 3: recon pre-pass outputs (filled once before the first turn).
+        self._planner_queue: List[Any] = []
+        self._recon_done = False
         self._pending_action: Optional[AssistantAction] = None
         if stop_on_first_proven is None:
             ekind = getattr(getattr(agent, "scope", None), "engagement_kind", "real")
@@ -472,9 +485,11 @@ class AssistantLoop:
         if self.focus:
             directives.append(f"OPERATOR FOCUS: concentrate on endpoint/param '{self.focus}'.")
         dblock = ("\n".join(directives) + "\n\n") if directives else ""
-        # Task 2: the structured probe-memory block, rendered with its OWN budget and
-        # placed BEFORE the transcript. This is additive -- the transcript tail above
-        # (its floor + head-fraction clip) is unchanged.
+        # Task 3 (site map + planner queue) then Task 2 (probe memory): all rendered
+        # with their OWN budgets and placed BEFORE the transcript. Purely additive --
+        # the transcript tail above (its floor + head-fraction clip) is unchanged.
+        rblock = self._render_recon_blocks()
+        rblock = (rblock + "\n\n") if rblock else ""
         mblock = self._render_probe_memory()
         mblock = (mblock + "\n\n") if mblock else ""
         return (
@@ -482,11 +497,87 @@ class AssistantLoop:
             f"Findings proven: {self._proven} | leads: {self._leads} | identified-unproven: {len(self._unproven)}."
             f"{proven_note}\n\n"
             f"{dblock}"
+            f"{rblock}"
             f"{mblock}"
             f"=== ASSESSMENT TRANSCRIPT (your prior reasoning + real tool results) ===\n"
             f"{tail or '(nothing yet -- start by modeling the target)'}\n\n"
             f"Decide your next move. Emit exactly one ```tool block, or ask_operator, or state you are done."
         )
+
+    def _render_recon_blocks(self) -> str:
+        """Render the SITE MAP + PLANNER QUEUE blocks (Task 3). Budgeted separately
+        from the transcript; never raises."""
+        try:
+            parts = []
+            smap = getattr(self._probes, "sitemap", None)
+            if smap is not None:
+                parts.append(render_sitemap(smap, max_chars=self._SITEMAP_CHARS))
+            if self._planner_queue:
+                parts.append(render_planner_queue(self._planner_queue, max_chars=self._PLANNER_QUEUE_CHARS))
+            return "\n\n".join(p for p in parts if p)
+        except Exception:
+            return ""
+
+    # -- recon pre-pass (Task 3) ------------------------------------------
+
+    def _recon_prepass(self, target: str) -> None:
+        """Run recon_scan + browser_probe ONCE before the first reasoning turn,
+        normalize the results into a SiteMap that seeds the probe memory, and build
+        a candidate planner queue. Both engines run through the SAME gated executor
+        (_run_engine_captured -> CommandExecutor.execute_action): scope-lock,
+        risk-tier, egress and blind-scrub all still apply -- this only front-loads
+        mechanical discovery that the model was doing by hand. Disable with
+        PENTEST_RECON_PREPASS=0. Never raises and never aborts the run: a missing
+        engine, a gate refusal or a network failure just yields a smaller (or empty)
+        map, and the loop starts normally."""
+        if self._recon_done:
+            return
+        self._recon_done = True
+        if os.environ.get("PENTEST_RECON_PREPASS", "1").strip() == "0":
+            return
+        try:
+            from agents.common.browser_primitive import extract_browser_facts
+            from agents.common.recon_primitive import extract_recon_scan_facts
+        except Exception:
+            return
+
+        def _run(action_id: str):
+            # Engine not registered for this agent/scope -> skip silently.
+            try:
+                if self.registry is None or self.registry.get(action_id) is None:
+                    return None
+            except Exception:
+                return None
+            try:
+                res = self._run_engine_captured(
+                    AssistantAction(kind="engine", action_id=action_id, parameters={"target": target}))
+            except Exception as exc:
+                sys.stderr.write(f"[assistant_loop] recon pre-pass {action_id} skipped: "
+                                 f"{type(exc).__name__}: {exc}\n")
+                return None
+            self._transcript.append(f"[recon pre-pass] {res.get('display', '')}")
+            return res.get("scrubbed_full", "") if res.get("status") == "success" else ""
+
+        recon_out = _run("recon_scan")
+        browser_out = _run("browser_probe")
+
+        try:
+            recon_facts = extract_recon_scan_facts(recon_out or "", "")
+            browser_facts = extract_browser_facts(browser_out or "", "")
+            sitemap = build_sitemap(browser_facts, recon_facts)
+            # Seed the structured probe memory with the discovered surface, and build
+            # the candidate queue. Guidance only -- neither creates a Finding nor
+            # touches a gate.
+            self._probes.seed(sitemap)
+            self._planner_queue = build_planner_queue(sitemap)
+            if not sitemap.is_empty():
+                self._transcript.append(
+                    f"[recon pre-pass] site map: {len(sitemap.endpoints)} endpoint(s), "
+                    f"{len(sitemap.forms)} form(s), {len(sitemap.params)} param(s); "
+                    f"{len(self._planner_queue)} planner candidate(s) queued.")
+        except Exception as exc:
+            sys.stderr.write(f"[assistant_loop] recon pre-pass normalization skipped: "
+                             f"{type(exc).__name__}: {exc}\n")
 
     def _render_probe_memory(self) -> str:
         """Render the structured probe memory (Task 2). Budgeted separately from the
@@ -501,6 +592,15 @@ class AssistantLoop:
     # -- execution (through the gated executor) ---------------------------
 
     def _run_engine(self, action: AssistantAction) -> str:
+        """Run one engine action through the gated executor and return the display
+        string for the transcript (unchanged contract). See _run_engine_captured."""
+        return self._run_engine_captured(action)["display"]
+
+    def _run_engine_captured(self, action: AssistantAction) -> Dict[str, Any]:
+        """Core execution: the SAME gated path as before, but also returns the
+        ALREADY-scrubbed full observation text so the recon pre-pass can parse facts
+        from it without a second run or a second scrub. Keys: status, display,
+        scrubbed_full."""
         from core.action_contract import AIActionProposal, is_dynamic_probe, endpoint_scope_key
         params = dict(action.parameters or {})
         target = params.get("target") or getattr(self.agent.scope, "target", "") or ""
@@ -515,7 +615,8 @@ class AssistantLoop:
                 mode=self.agent.mode,
             )
         except Exception as exc:
-            return f"[{action.action_id} harness error: {type(exc).__name__}: {exc}]"
+            return {"status": "harness_error", "scrubbed_full": "",
+                    "display": f"[{action.action_id} harness error: {type(exc).__name__}: {exc}]"}
 
         status = exec_result.get("status", "unknown")
         # Record history entry (same shape the legacy loop + trajectory writers use).
@@ -548,7 +649,8 @@ class AssistantLoop:
             # this field -- record it so the model doesn't blindly re-queue it.
             self._record_probe(action, target, params,
                                outcome=("rejected" if reason else status), observation=str(reason))
-            return f"[{action.action_id} -> {status}] {reason}"
+            return {"status": status, "scrubbed_full": "",
+                    "display": f"[{action.action_id} -> {status}] {reason}"}
 
         # Build + scrub observations (blind-lab boundary preserved).
         pieces = []
@@ -574,7 +676,8 @@ class AssistantLoop:
         else:
             outcome, vclass = "observed", (action.action_id or "")
         self._record_probe(action, target, params, outcome=outcome, observation=full, vuln_class=vclass)
-        return f"[{action.action_id} -> success]\n" + "\n".join(p for p in pieces if p)
+        return {"status": "success", "scrubbed_full": full,
+                "display": f"[{action.action_id} -> success]\n" + "\n".join(p for p in pieces if p)}
 
     @staticmethod
     def _parse_vuln_signal(text: str) -> Optional[Dict[str, Any]]:
@@ -596,10 +699,17 @@ class AssistantLoop:
                     return obj
         return None
 
+    # Surface-DISCOVERY engines (not per-field injection probes). Their output
+    # populates the SITE MAP, so they must not also appear as a "tested" field in
+    # the per-field probe memory -- whether run by the pre-pass or by the model.
+    _DISCOVERY_ACTIONS = {"recon_scan", "browser_probe"}
+
     def _record_probe(self, action: AssistantAction, target: str, params: Dict[str, Any],
                       *, outcome: str, observation: str, vuln_class: Optional[str] = None) -> None:
         """Defensive wrapper around the ledger: a reasoning aide must never crash a
         turn, so a record failure is logged and swallowed."""
+        if (action.action_id or "") in self._DISCOVERY_ACTIONS:
+            return
         try:
             self._probes.record(
                 action_id=action.action_id or "",
@@ -915,6 +1025,10 @@ class AssistantLoop:
         status = "exhausted"
         crash_error: Optional[str] = None
         self._transcript.append(f"TARGET: {target} | start mode: {self.mode}")
+        # Task 3: front-load mechanical discovery ONCE before the first reasoning
+        # turn, so the model starts already knowing the site map + a candidate queue
+        # instead of spending turns re-calling recon_scan/browser_probe.
+        self._recon_prepass(target)
         while steps < self.max_steps:
             # BUG 1: STOP NOW exits cleanly at the top of every turn (manual OR
             # autonomous), before another LLM call or tool run is started.
