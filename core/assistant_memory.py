@@ -210,12 +210,35 @@ class ProbeLedger:
 
     def __init__(self) -> None:
         self._mem: Dict[Tuple[str, str], EndpointParamMemory] = {}
+        # Task 3: the recon pre-pass's normalized SiteMap becomes this memory's
+        # INITIAL state (duck-typed -- see core/assistant_recon.SiteMap). Stored so
+        # the structured memory holds both the discovered surface and probe results.
+        self.sitemap: Any = None
 
     def __len__(self) -> int:
         return len(self._mem)
 
     def get(self, endpoint: str, param: str) -> Optional[EndpointParamMemory]:
         return self._mem.get((endpoint, param))
+
+    def seed(self, sitemap: Any) -> None:
+        """Task 3: adopt a recon SiteMap as initial state. Stores it and registers
+        every discovered (endpoint, param) as KNOWN-but-untested surface (so
+        seen_probe/get can reference it); render() still only lists fields that have
+        actually been probed. Never raises."""
+        self.sitemap = sitemap
+        try:
+            pairs = sitemap.endpoint_params() if sitemap is not None else []
+        except Exception:
+            pairs = []
+        self.seed_surface(pairs)
+
+    def seed_surface(self, pairs) -> None:
+        """Register (endpoint, param) pairs as known surface with zero probes."""
+        for endpoint, param in (pairs or []):
+            key = (endpoint or "/", param or "(no-param)")
+            if key not in self._mem:
+                self._mem[key] = EndpointParamMemory(endpoint=key[0], param=key[1])
 
     def record(
         self,
@@ -272,9 +295,12 @@ class ProbeLedger:
         """Compact 'already tested' block for the prompt. Most-probed endpoints
         first; truncates with a truthful marker if it would exceed `max_chars`.
         Returns '' when nothing has been recorded."""
-        if not self._mem:
+        # Only fields actually PROBED belong here; known-but-untested surface seeded
+        # from recon is shown in the separate SITE MAP block, not as "already tested".
+        probed = [m for m in self._mem.values() if m.probe_count > 0]
+        if not probed:
             return ""
-        order = sorted(self._mem.values(), key=lambda m: (-m.probe_count, m.endpoint, m.param))
+        order = sorted(probed, key=lambda m: (-m.probe_count, m.endpoint, m.param))
         header = ("=== PROBE MEMORY (structured; what you have ALREADY tested per field -- "
                   "do NOT re-derive these) ===")
         lines: List[str] = [header]

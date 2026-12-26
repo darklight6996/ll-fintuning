@@ -448,5 +448,85 @@ def test_probe_memory_absent_when_no_probes_run():
     assert "PROBE MEMORY" not in loop._build_prompt("http://h.example/")
 
 
+# ---------------------------------------------------------------------------
+# Task 3: recon pre-pass + lightweight planner queue.
+# ---------------------------------------------------------------------------
+
+def _recon_registry():
+    """Registry whose recon_scan + browser_probe emit fixture coverage JSON (no
+    network), routed through the same low-risk auto-run path the real engines use."""
+    reg = ActionRegistry(agent_name="t")
+
+    class _P(BaseModel):
+        model_config = {"extra": "forbid"}
+        target: str = Field("")
+
+    def _emit_action(action_id, phase, fixture):
+        code = "import json; print(json.dumps(%r))" % fixture
+        reg.register(ActionDefinition(
+            action_id=action_id, phase=phase, description="recon fixture",
+            params_model=_P, allowed_target_kinds=["url", "domain", "ip"], command_builder="b",
+            requires_active_testing=False, network_effect="read_only", state_change="none",
+            risk_level="low"),
+            lambda p, _c=code: [[sys.executable, "-c", _c]])
+
+    _emit_action("recon_scan", "recon", {"recon": {
+        "tech": [{"name": "Apache"}], "tls": {"hsts": False, "missing_security_headers": ["X-Frame-Options"]},
+        "auth_pages": ["/login"], "js_recon": {"routes": ["/my-account"], "forms": []}}})
+    _emit_action("browser_probe", "endpoint_discovery", {
+        "discovered_endpoints": ["http://h.example/post?postId=3"],
+        "forms": [{"action": "http://h.example/post/comment", "method": "post",
+                   "inputs": ["comment", "website", "csrf"]}],
+        "parameters": ["postId", "comment", "website", "csrf"],
+        "session_cookies": {"session": "x"}})
+    return reg
+
+
+def test_recon_prepass_seeds_sitemap_and_queue():
+    loop = AssistantLoop(_agent(), _recon_registry(), _Chat([]), advisor=_Advisor(), max_steps=5)
+    loop._recon_prepass("http://h.example/")
+    sm = loop._probes.sitemap
+    assert sm is not None and not sm.is_empty()
+    assert {"comment", "website", "postId"} <= set(sm.params)
+    # Planner queue ranked the website field first.
+    assert loop._planner_queue and loop._planner_queue[0].param == "website"
+    assert loop._planner_queue[0].vuln_classes[0] == "ssrf"
+    # The discovered surface seeded the probe memory as known-but-untested.
+    assert loop._probes.get("/post/comment", "website") is not None
+
+
+def test_recon_prepass_blocks_injected_before_transcript():
+    loop = AssistantLoop(_agent(), _recon_registry(), _Chat([]), advisor=_Advisor(), max_steps=5)
+    loop._recon_prepass("http://h.example/")
+    prompt = loop._build_prompt("http://h.example/")
+    assert "SITE MAP" in prompt and "PLANNER QUEUE" in prompt
+    assert prompt.index("SITE MAP") < prompt.index("PLANNER QUEUE") < prompt.index("ASSESSMENT TRANSCRIPT")
+    # Seeded-but-untested surface does NOT appear as "already tested".
+    assert "PROBE MEMORY" not in prompt
+
+
+def test_recon_prepass_is_idempotent():
+    loop = AssistantLoop(_agent(), _recon_registry(), _Chat([]), advisor=_Advisor(), max_steps=5)
+    loop._recon_prepass("http://h.example/")
+    n = len(loop._planner_queue)
+    loop._recon_prepass("http://h.example/")      # second call is a no-op
+    assert len(loop._planner_queue) == n and loop._recon_done is True
+
+
+def test_recon_prepass_disabled_by_env(monkeypatch):
+    monkeypatch.setenv("PENTEST_RECON_PREPASS", "0")
+    loop = AssistantLoop(_agent(), _recon_registry(), _Chat([]), advisor=_Advisor(), max_steps=5)
+    loop._recon_prepass("http://h.example/")
+    assert loop._probes.sitemap is None and not loop._planner_queue
+
+
+def test_recon_prepass_graceful_when_engines_absent():
+    # _benign_registry has no recon_scan/browser_probe -> empty map, no crash, no blocks.
+    loop = AssistantLoop(_agent(), _benign_registry(), _Chat([]), advisor=_Advisor(), max_steps=5)
+    loop._recon_prepass("http://h.example/")
+    assert (loop._probes.sitemap is None) or loop._probes.sitemap.is_empty()
+    assert "SITE MAP" not in loop._build_prompt("http://h.example/")
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

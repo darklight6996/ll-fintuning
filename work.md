@@ -3439,3 +3439,55 @@ history and training trajectories). Implementation log entry appended below afte
           copilot prompt/guidance cite `seen_probe()` to actively discourage a repeat (currently the block
           is informational); and consider surfacing the ledger in the cockpit. Neither done here (keeps the
           change minimal and gate-free).
+
+### [2026-12-27 12:30 +05:00] claude-opus — Task 3: recon pre-pass + lightweight planner queue (ARTEX-inspired, scoped down)
+- branch: feat/recon-prepass-planner-queue (off clean main; Task 0/1/2 merged in 1d8fea43).
+- did:    Front-loaded the mechanical discovery the copilot was spending its first several turns on
+          (observed: redundant recon_scan/browser_probe calls before any hypothesis). Two deterministic,
+          network-free pieces, both running BEFORE the model's first turn.
+          (1) RECON PRE-PASS -- AssistantLoop._recon_prepass(target), called once at run() start (guarded,
+          idempotent, disable via PENTEST_RECON_PREPASS=0). It runs recon_scan + browser_probe through the
+          SAME gated path as any probe: refactored _run_engine into _run_engine_captured (returns status +
+          display + the ALREADY-blind-scrubbed full text) with _run_engine as a thin wrapper (unchanged
+          string contract). The pre-pass parses the engines' own fact extractors
+          (extract_recon_scan_facts / extract_browser_facts) off that scrubbed text -- no second run, no
+          second scrub. core/assistant_recon.build_sitemap() normalizes both bundles into a SiteMap
+          (endpoints, forms+inputs, params, cookies, tech, headers, auth pages; host stripped to paths).
+          ProbeLedger.seed(sitemap) adopts it as the probe memory's INITIAL state and registers each
+          discovered (endpoint,param) as known-but-untested surface.
+          (2) PLANNER QUEUE -- build_planner_queue(sitemap) ranks (endpoint, param, likely-classes)
+          candidates from name/shape rules (website/url->ssrf/open-redirect/xss; numeric id->idor/sqli;
+          search->xss/sqli; file/path->lfi; free-text->xss/stored-xss; etc.), deterministic sort by score.
+          Both the SITE MAP and PLANNER QUEUE are rendered as SEPARATE blocks with their OWN budgets
+          (_SITEMAP_CHARS=1500, _PLANNER_QUEUE_CHARS=1200), injected BEFORE the transcript in _build_prompt.
+          The recon engines are added to a _DISCOVERY_ACTIONS set so they never pollute the per-field probe
+          memory as "tested" (they populate the site map instead); render() of the probe memory now skips
+          zero-probe (seeded) entries so known-but-untested surface shows only in the SITE MAP block.
+- why:    Task 3 -- stop burning turns + context on discovery that needs no reasoning model; start turn 1
+          with a known surface + prioritized hypothesis space.
+- CONSTRAINTS HONORED (verified): the transcript logic is UNTOUCHED -- _TRANSCRIPT_FLOOR_CHARS /
+  _TRANSCRIPT_HEAD_FRACTION / _clip_head_tail / _transcript_budget are unchanged; the two new blocks are
+  additive with independent budgets (tests assert SITE MAP < PLANNER QUEUE < TRANSCRIPT). Finding semantics
+  UNCHANGED (the queue/map hold no finding authority; EvidenceStore untouched). Both engines go through
+  CommandExecutor.execute_action -- scope-lock, risk-tier (recon is low/observational), egress and
+  BLIND-SCRUB all still fire; the pre-pass parses only already-scrubbed text and does no network itself. A
+  missing engine / gate refusal / failure yields a smaller or empty map and the loop starts normally (never
+  raises, never aborts -- Task-1 spirit). No change to execute_action's single-path gating.
+- OUT OF SCOPE (not built, per the task): concurrent multi-worker agents, a separate planner process,
+  inter-worker state merging, any execute_action change. None were needed -- the pre-pass is a single
+  sequential call site before the loop, and the queue is passive prompt guidance.
+- files:  core/assistant_recon.py (NEW), core/assistant_memory.py (seed/seed_surface + render skips
+          zero-probe), core/assistant_loop.py (_run_engine_captured refactor, _recon_prepass,
+          _render_recon_blocks, _DISCOVERY_ACTIONS, constants, imports), tests/test_assistant_recon.py
+          (NEW, 8), tests/test_assistant_mode.py (+6 pre-pass integration tests), work.md
+- status: done. New: test_assistant_recon.py 8/8; test_assistant_mode.py 35/35; test_assistant_memory.py
+          10/10. FULL SUITE: 828 passed, 8 skipped, 2 failed -- and both failures
+          (test_assistant_loop_context::test_long_transcript_keeps_head_and_tail and
+          test_render_fidelity::test_render_budgets_track_configured_context) reproduce IDENTICALLY on
+          committed main (verified by checkout), so they are PRE-EXISTING + env-related (this WSL env
+          collapses the context-window-derived budgets to the OpenRouter default); this branch adds ZERO
+          new failures. ruff CLEAN on the 2 new files + the touched memory file; core/assistant_loop.py
+          still carries only its 2 PRE-EXISTING findings (I001 local-import, F541 f-string), none new.
+- next:   not committed/pushed (awaiting operator per standing workflow). Optional follow-ups (NOT done):
+          surface the SITE MAP/queue in the cockpit; have the prompt actively cite the queue order; let the
+          model mark a queue item consumed. All passive-guidance extensions, no gate impact.
