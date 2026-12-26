@@ -3290,3 +3290,152 @@ history and training trajectories). Implementation log entry appended below afte
   LIVE VALIDATION *** NOT RUN ***, honestly: this environment (WSL venv) has NO OpenRouter key (OPENROUTER_API_KEY unset), NO Ollama backend (OLLAMA_BASE_URL unset), and no fresh lab URL was supplied -- so a run here would either hit the no-silent-fallback refusal or the meaningless CPU flan-t5 model. Per the campaign's standing pattern (operator supplies key + fresh lab) and the task's own "document the reason it genuinely couldn't be reached", I am NOT claiming a proven-finding success. The 2 blind-lab validations remain to be run by/with the operator.
 - COMMIT: HELD, needs-human. The working tree has ~885 files modified by OTHER agents' UNCOMMITTED work (every agents/*/completion.py, all of ll-finetuning/rag/core/*, eval scenarios, gui/session.py, core/action_contract.py, core/tools/xxe_probe_runner.py, ...), and core/assistant_loop.py itself carried uncommitted edits from a prior session before I touched it (my diff reads 211/20 but ~50 lines predate me). I cannot stage a clean, correctly-attributed commit of only my change without sweeping or misattributing others' in-flight work (AGENTS.md/CLAUDE.md collision rule). Not committing/pushing until the operator says how they want the tree handled.
 - next:   (1) operator runs the 2 blind-lab validations with a funded 540B key + a FRESH lab URL (PENTEST_ENABLE_SELF_SCRIPTING=1, OPENROUTER_API_KEY, OPENROUTER_MODEL=nvidia/nemotron-3-ultra-550b-a55b, OPENROUTER_NUM_CTX=131072, python run_portswigger_lab.py --blind <URL>); watch that early recon no longer scrolls out, tool output shows endpoints/params, the model emits valid engine params (schema now in prompt), and multiple probes can run in a turn; report PROVEN y/n + the exact stall point if not. (2) operator decides how to commit given the pre-existing uncommitted tree (my 2 files + this entry only, or a broader cleanup commit).
+
+### [2026-12-26 17:40 +05:00] claude-opus — browser_exec FALSE-POSITIVE fix (truthy detector no longer == confirmed XSS)
+- did:    Fixed a false-positive in the browser_exec oracle (core/tools/browser_exec_runner.py).
+          Root cause CONFIRMED (matches the reported diagnosis exactly): the old verdict ended with
+          `if detector and detector_ok and detector_result:` -> ANY non-empty detector_js return value
+          was reported as `confirmed:true / vuln_class:xss / severity:high`, with NO tie to an injected
+          payload executing. So `detector_js` used as a plain DOM/value-EXTRACTION utility
+          (`form[...].outerHTML`, `input[name="csrf"].value`, `document.title`,
+          `body.innerHTML.includes('marker-never-injected')`) always "confirmed" high XSS. The three
+          live-run FPs reproduce precisely under the old rule.
+          Fix: extracted the oracle into a pure, Chromium-free `_verdict(...)` + a new
+          `_detector_confirms_execution(marker, detector_result)`. Execution evidence is now required:
+          (1) a fired JS dialog, (2) the unique MARKER surfaced via a dialog/console write (execution-only
+          channels, unchanged), or (3) a detector that READS BACK the marker sentinel the payload wrote
+          on execution -- with a reflection guard (a marker present only inside an HTML/markup blob is
+          inert reflection, not execution, so it does not confirm). A bare truthy value never confirms.
+          Updated the `detector_js` field doc in agents/common/browser_exec_authoring.py to state the
+          new contract (must return your marker; raw DOM extraction does not confirm). Added
+          tests/test_browser_exec_verdict.py (16 tests): the 3 live FPs + document.title + reflected-marker
+          all -> confirmed:false; dialog/console/marker-sentinel execution still -> confirmed:true/high.
+- why:    Task 0 (highest priority). A confirmed-high-XSS signal on pure DOM extraction is a real
+          false positive. See downstream analysis below for WHY it didn't inflate findings_count in the
+          surfacing run, and where it WOULD have (legacy planner).
+- DOWNSTREAM (the findings_count:0 question, answered explicitly): a browser_exec vuln_signal's per-call
+  `confirmed` flag is consumed DIFFERENTLY by the two front-ends:
+    * ASSISTANT MODE (the run that surfaced this; run_portswigger_lab.py --blind defaults here):
+      findings_count = proven + leads + unproven is built ONLY from explicit model `record_finding` /
+      `record_unproven` actions (core/assistant_loop.py:_record_finding/_record_unproven, counted at ~L870).
+      An engine's `confirmed` flag is shown to the model as a tool result but NEVER auto-creates a finding;
+      and even when the model DOES call record_finding, _record_finding re-scores it via
+      `_confirmation_strength(source="self_script", ...)` (model-authored scrutiny). So findings_count:0
+      was by DESIGN for this mode -- the aggregation is action-based, not engine-flag-based. BUT it was
+      partly LUCK the model didn't echo the bogus "confirmed XSS high" tool line into a record_finding;
+      the misleading signal was still actively harmful (could induce exactly that).
+    * LEGACY PLANNER (--legacy-planner): agents/base_agent.py::_promote_evidence_if_warranted auto-builds
+      Hypothesis->Validation->Finding from ANY `satisfies_phase=True` engine's confirmed vuln_signal
+      (L713-737). browser_exec has satisfies_phase=True AND is NOT in `_MODEL_AUTHORED_ACTIONS`
+      ({self_script, nuclei_template}), so `_confirmation_strength` returns "proven" (L341-342). There the
+      FP WOULD become a PROVEN high-severity XSS finding -- a real false positive. The runner fix closes
+      both paths at the source.
+- scope check: quick grep of the other engines (http_probe, race/raw_http/ssrf/xxe/nuclei_template runners)
+  -- none share the "truthy eval -> confirmed" pattern; each confirmed:true is tied to a concrete oracle
+  (SQL error, OOB interaction, race-window overrun, smuggling timing, template match). browser_probe.py
+  only ever emits confirmed:false (coverage tool). No other change needed.
+- files:  core/tools/browser_exec_runner.py, agents/common/browser_exec_authoring.py,
+          tests/test_browser_exec_verdict.py, work.md
+- status: done. New tests 16/16 pass. Existing browser_exec-touching suites green
+          (test_dc1_capability + test_dc4_fixes + test_functional_audit_fixes + test_audit_remediation_10 = 40 passed;
+          test_assistant_mode = 24 passed). ruff clean on all 3 touched source files. No MUST-PRESERVE
+          weakened (this STRENGTHENS confirmation rigor #1).
+- next:   (optional) consider adding browser_exec to _MODEL_AUTHORED_ACTIONS so the legacy planner also
+          applies model-authored premise cross-checks to it -- NOT done here (out of scope, and the runner
+          fix already removes the FP). Operator: fold into a commit per the standing uncommitted-tree note.
+
+### [2026-12-26 18:30 +05:00] claude-opus — Task 1: assistant-mode autonomous loop no longer dies silently on a turn crash
+- did:    Root-caused + fixed the silent process-death in core/assistant_loop.py's autonomous turn loop.
+          MECHANISM (reproduced, /tmp scratch repro): the `run()` while-loop body and `_autonomous_turn`
+          had NO exception boundary. The only guard in a turn was inside `_run_engine` around
+          `executor.execute_action(...)` -- and the post-execution BOOKKEEPING (scope_key,
+          append_autonomous_history, _history_results_for_store, blind-scrub) sat OUTSIDE that try, at
+          L492-523. So a self_script that executed successfully through the gated executor, then raised
+          during bookkeeping (or anything else in a turn: the generate_raw LLM call, extract_actions,
+          knowledge_lookup, record_finding), propagated straight out of `run()`. On the CLI
+          (run_portswigger_lab.run_lab -> loop.run(), no try) the harness then never wrote the trajectory
+          or printed RESULT -> "no result"; and in the cockpit (gui/session.py runs the loop in a
+          BACKGROUND THREAD) a thread exception surfaces nothing to the operator and the thread just
+          dies -> "no result, no error, no next turn; ps shows the process/worker gone". The 5x-HTTP /
+          --timeout 40 self_script is just the trigger that made a long turn more likely to hit a
+          mid-turn error; the bug is the missing boundary, not the script.
+          FIX (minimal, visibility/robustness only -- NO gate loosened; every action still goes through
+          CommandExecutor.execute_action):
+            1. Wrapped each turn's work (manual + autonomous branches) in try/except in `run()`:
+               - Exception -> print a FULL traceback to stderr (flushed), append it to the transcript,
+                 emit a terminal `error` event (cockpit sees it), set status="crashed" + `error` on the
+                 result, and end the run gracefully (so the harness still writes trajectory + RESULT).
+               - KeyboardInterrupt -> status="interrupted", clean break.
+            2. Made `_run_engine`'s post-execution bookkeeping non-fatal (inner try/except): a history /
+               scope-key failure now logs to stderr and the successful probe's OBSERVATION is still
+               returned to the model, instead of nuking the whole run.
+            3. Added "error" (None on a clean run, the crash string otherwise) to the result dict.
+          Added `import sys` + `import traceback` (neither was imported; `sys` was unused before).
+- why:    Task 1. "any crash here must print a traceback or clear error, never die silently."
+- repro:  /tmp/claude-1000/s/.../repro_crash.py (bookkeeping crash) + repro_crash2.py (LLM-call crash):
+          before the fix loop.run() raised/propagated (crash, no result dict); after, it returns
+          {status:"crashed"|non-crash, error:...}, prints a traceback to stderr, records the error in the
+          transcript, and emits an `error` event. Both verified.
+- files:  core/assistant_loop.py, tests/test_assistant_mode.py (+2 tests), work.md
+- status: done. tests/test_assistant_mode.py 26/26 (was 24; +test_turn_crash_is_surfaced_not_silent,
+          +test_bookkeeping_error_after_success_is_nonfatal). GUI backend/phase2/remediation/script_launch
+          + assistant_loop_context slice: 71 passed. ruff: NO new findings on the touched files (the 2 in
+          assistant_loop.py @ L478/L776 and the test-file E402s are PRE-EXISTING, confirmed via git stash).
+          No MUST-PRESERVE weakened.
+- PRE-EXISTING (not mine, flagged honestly): tests/test_assistant_loop_context.py::
+          test_long_transcript_keeps_head_and_tail FAILS on this WSL env -- and ALSO fails on the stashed
+          pre-change tree (git stash verified), so it is NOT introduced by this change. It asserts an
+          "omitted" budget marker that doesn't appear under this env's NUM_CTX; whoever owns the
+          2026-12-26 16:45 context-fix entry should check it against their 8-shard baseline.
+- next:   operator: fold into a commit per the standing uncommitted-tree note. Optional follow-up: if the
+          cockpit should RESUME after a turn crash rather than end the hunt, change the except-branch to
+          record + continue (with a consecutive-crash cap) instead of break -- deliberately NOT done here
+          (ending cleanly is the safe minimal behavior and matches "never silent").
+
+### [2026-12-26 19:45 +05:00] claude-opus — Task 2: structured per-endpoint/param PROBE MEMORY for assistant mode
+- did:    Added a small, deterministic side-ledger so the copilot stops re-deriving facts it already
+          proved (the reported failure: it re-tests whether quotes get HTML-encoded on the SAME field,
+          turn after turn, because its only memory was re-reading the long transcript).
+          NEW module core/assistant_memory.py (original code): `ProbeLedger` keyed by (endpoint, param),
+          plus pure helpers (char_classes_in, payload_text, endpoint_param_of, infer_context,
+          observed_behaviors). For every executed probe it distils, per field: which CHARACTER CLASSES the
+          payload exercised (quotes/angle-brackets/parens/backtick/semicolon/template-expr/sql-comment/
+          null-byte/path-traversal -- deliberately NOT '/','=','&','?' which are URL noise), the injection
+          CONTEXT (explicit field if the model gave one, else a light guess), the response BEHAVIOUR
+          actually observed (which injected glyphs came back HTML-encoded -- the exact "quotes encoded"
+          fact; payload reflected raw; 403/WAF/stripped/escaped signals), and the OUTCOME
+          (confirmed/negative/observed/rejected/failed/timeout, as a per-field Counter). `render()` emits a
+          compact, budget-bounded "what you've ALREADY tested -- don't re-derive these" block, most-probed
+          endpoints first, truncated with a truthful marker. `seen_probe()` is a repeat-probe hint (unused
+          by the gate; available to callers).
+          WIRING in core/assistant_loop.py: instantiate `self._probes = ProbeLedger()` in __init__; feed it
+          in `_run_engine` for BOTH the non-success early-return (rejected/failed/timeout is still a tested
+          fact) and the success path, using the text that is ALREADY blind-scrubbed in that method (the
+          ledger never scrubs and stores only distilled sets/counts, not raw bodies); outcome derived from
+          the probe's own vuln_signal via a new pure `_parse_vuln_signal`. Injected in `_build_prompt` as a
+          SEPARATE block placed BEFORE the transcript, rendered with its OWN budget (`_PROBE_MEMORY_CHARS`
+          = 2000, env override PENTEST_PROBE_MEMORY_CHARS). The record + render are both wrapped so a ledger
+          error only logs to stderr and never crashes a turn.
+- why:    Task 2 -- cut the turns wasted re-establishing per-field facts; structured recall distinct from
+          the transcript text.
+- CONSTRAINTS HONORED (verified): the existing _TRANSCRIPT_FLOOR_CHARS / _TRANSCRIPT_HEAD_FRACTION /
+  _clip_head_tail / _transcript_budget logic is UNTOUCHED -- the memory block is additive, with its own
+  budget, placed alongside the transcript (test asserts both blocks present, memory before transcript).
+  EvidenceStore: untouched (the ledger is a separate reasoning aide, holds no finding authority). Tier
+  0/1/2 approval, scope-locking, blind-mode scrubbing: untouched -- the ledger is fed read-only from
+  observations that already passed all of them; it performs no network and no scrubbing. Original code
+  only (data model/heuristics/rendering are ours; the per-target-memory idea is generic, no code copied).
+- files:  core/assistant_memory.py (NEW), core/assistant_loop.py, tests/test_assistant_memory.py (NEW, 10),
+          tests/test_assistant_mode.py (+3 integration tests), work.md
+- status: done. New: test_assistant_memory.py 10/10; test_assistant_mode.py 29/29 (26 -> +3). Broader slice
+          (assistant + memory + gui backend/phase2/remediation/script_launch): 84 passed. ruff CLEAN on the
+          2 new files; core/assistant_loop.py still has only its 2 PRE-EXISTING findings (I001 @ the
+          function-local import L504, F541 f-string @ L852), none introduced here. Import smoke OK.
+- PRE-EXISTING (still open, NOT mine -- same as the 18:30 entry): test_assistant_loop_context.py::
+          test_long_transcript_keeps_head_and_tail fails on this WSL env AND on the pre-change tree; my
+          change adds an EMPTY memory block when no probes ran and never touches the transcript clip, so it
+          is unrelated.
+- next:   operator: fold into a commit per the standing uncommitted-tree note. Optional follow-up: have the
+          copilot prompt/guidance cite `seen_probe()` to actively discourage a repeat (currently the block
+          is informational); and consider surfacing the ledger in the cockpit. Neither done here (keeps the
+          change minimal and gate-free).

@@ -355,5 +355,98 @@ def test_operator_confirm_promotes_unproven_to_proven():
     assert res["identified_unproven"][0]["operator_confirmed"] is True
 
 
+# ---------------------------------------------------------------------------
+# Task 1: the autonomous turn loop must NEVER die silently.
+# Regression for a --blind run where a self_script was approved + executed, then
+# the process exited with no result / no error / no next turn (the crash
+# propagated straight out of run()). A turn crash must now be surfaced (traceback
+# + transcript + error event) and the run must return a result, not vanish.
+# ---------------------------------------------------------------------------
+
+class _CrashChat:
+    """LLM backend that drops mid-turn (e.g. the real run's network/backend error)."""
+    def generate_raw(self, prompt, max_new_tokens=None, system_prompt=None, **k):
+        raise ConnectionResetError("LLM backend dropped mid-turn")
+    def _get_llm_router(self):
+        r = type("R", (), {})()
+        r.last_reasoning = None
+        return r
+
+
+def test_turn_crash_is_surfaced_not_silent(capsys):
+    events = []
+    loop = AssistantLoop(_agent(), _benign_registry(), _CrashChat(), max_steps=3,
+                         event_emitter=lambda *a, **k: events.append((a, k)))
+    res = loop.run("http://h.example/")              # must NOT raise
+    assert res["status"] == "crashed"
+    assert "ConnectionResetError" in (res.get("error") or "")
+    assert "CRASHED" in res["transcript"]            # surfaced to the operator transcript
+    assert any(a and a[0] == "error" for a, k in events)   # cockpit gets a terminal event
+    assert "Traceback" in capsys.readouterr().err    # a real traceback hit stderr
+
+
+class _BookkeepingCrashSession(_FakeSession):
+    """append_autonomous_history blows up AFTER the action already executed."""
+    def append_autonomous_history(self, entry):
+        raise RuntimeError("history writer blew up after the probe executed")
+
+
+def test_bookkeeping_error_after_success_is_nonfatal(capsys):
+    # The probe ran through the gated executor; a bookkeeping failure must not
+    # discard its observation nor crash the run.
+    agent = _agent()
+    agent.session_mgr = _BookkeepingCrashSession()
+    chat = _Chat(['```tool\n{"action":"http_probe","target":"http://h.example/"}\n```', "done."])
+    loop = AssistantLoop(agent, _benign_registry(), chat, advisor=_Advisor(), max_steps=3)
+    res = loop.run("http://h.example/")              # must NOT raise
+    assert res["status"] != "crashed"
+    assert res.get("error") is None
+    # The successful probe's observation still reached the transcript.
+    assert any("http_probe -> success" in t for t in loop._transcript)
+    assert "non-fatal history-bookkeeping error" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Task 2: structured probe memory is populated from runs and injected into the
+# prompt ALONGSIDE (not inside) the transcript.
+# ---------------------------------------------------------------------------
+
+def test_probe_memory_populated_and_injected_into_prompt():
+    from core.assistant_loop import AssistantAction
+    loop = AssistantLoop(_agent(), _benign_registry(), _Chat([]), advisor=_Advisor(), max_steps=5)
+    # Run one http_probe whose target carries an injected payload on 'comment'.
+    action = AssistantAction(kind="engine", action_id="http_probe",
+                             parameters={"target": "http://h.example/post/comment?comment='\"<script>"})
+    loop._run_engine(action)
+    mem = loop._probes.get("/post/comment", "comment")
+    assert mem is not None and mem.probe_count == 1
+    assert {"single-quote", "double-quote", "angle-brackets"} <= mem.char_classes
+
+    prompt = loop._build_prompt("http://h.example/")
+    assert "PROBE MEMORY" in prompt                      # the structured block is present
+    assert "/post/comment" in prompt and "comment" in prompt
+    assert "single-quote" in prompt
+    # Injected ALONGSIDE the transcript -- the transcript section is still there.
+    assert "ASSESSMENT TRANSCRIPT" in prompt
+    # Block sits BEFORE the transcript section (additive placement).
+    assert prompt.index("PROBE MEMORY") < prompt.index("ASSESSMENT TRANSCRIPT")
+
+
+def test_probe_memory_merges_repeat_probes_on_same_field():
+    from core.assistant_loop import AssistantAction
+    loop = AssistantLoop(_agent(), _benign_registry(), _Chat([]), advisor=_Advisor(), max_steps=5)
+    a = AssistantAction(kind="engine", action_id="http_probe",
+                        parameters={"target": "http://h.example/post/comment?comment='"})
+    loop._run_engine(a)
+    loop._run_engine(a)
+    mem = loop._probes.get("/post/comment", "comment")
+    assert mem.probe_count == 2 and len(loop._probes) == 1      # merged, not duplicated
+
+
+def test_probe_memory_absent_when_no_probes_run():
+    loop = AssistantLoop(_agent(), _benign_registry(), _Chat([]), advisor=_Advisor(), max_steps=5)
+    assert "PROBE MEMORY" not in loop._build_prompt("http://h.example/")
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

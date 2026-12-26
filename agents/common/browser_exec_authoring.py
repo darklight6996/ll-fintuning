@@ -33,8 +33,11 @@ class BrowserExecParams(BaseModel):
     hypothesis: str = Field(..., description="One line: the client-side suspicion this confirms (DOM/reflected/stored XSS).")
     marker: str = Field(..., description="A unique canary string your BENIGN payload surfaces on execution, e.g. "
                                          "alert('MARKER') or console.log('MARKER'). Confirmed only if it actually runs.")
-    detector_js: Optional[str] = Field(None, description="Optional JS expression evaluated AFTER load; a truthy result "
-                                                         "confirms (e.g. reading a DOM property/sink you polluted).")
+    detector_js: Optional[str] = Field(None, description="Optional JS expression evaluated AFTER load. It confirms ONLY "
+                                                         "if it returns back your unique MARKER -- i.e. your payload wrote "
+                                                         "the marker into a DOM property / JS global on EXECUTION and this "
+                                                         "reads it back (e.g. window.__x). A bare truthy value or raw DOM "
+                                                         "extraction (outerHTML, a token, document.title) does NOT confirm.")
     click_selector: Optional[str] = Field(None, description="Optional CSS selector to click after load, to trigger an "
                                                             "event-driven sink (stored / DOM XSS).")
 
