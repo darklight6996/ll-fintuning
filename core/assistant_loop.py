@@ -34,8 +34,12 @@ available on demand, never mandatory. The executor's gates still fire.
 import json
 import os
 import re
+import sys
+import traceback
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
+
+from core.assistant_memory import ProbeLedger
 
 # Engine/tool action_ids the forgiving extractor recognizes from prose (the
 # registry's Gate 1 remains authoritative -- an unknown id is simply rejected
@@ -277,6 +281,10 @@ class AssistantLoop:
     # flat 1500 so a real HTML page / JS bundle / HTTP body shows its endpoints and
     # params; overridable via PENTEST_ASSISTANT_SNIPPET_CHARS, kept head+tail.
     _SNIPPET_FLOOR_CHARS = 8000
+    # Task 2: char budget for the structured PROBE-MEMORY block, injected ALONGSIDE
+    # (not inside) the transcript so the transcript floor/head-fraction logic is
+    # untouched. Overridable via PENTEST_PROBE_MEMORY_CHARS.
+    _PROBE_MEMORY_CHARS = 2000
 
     def __init__(self, agent, registry, chat_assistant, advisor=None,
                  max_steps: int = 25, operator_io: Optional[Callable[[str], Optional[str]]] = None,
@@ -295,6 +303,10 @@ class AssistantLoop:
         self._leads = 0
         self._unproven: List[Dict[str, Any]] = []
         self._obs_count = 0
+        # Task 2: structured per-endpoint/param probe memory, distinct from the
+        # transcript. Fed read-only from already-scrubbed observations; holds no
+        # authority over findings and touches no gate (see core/assistant_memory.py).
+        self._probes = ProbeLedger()
         self._pending_action: Optional[AssistantAction] = None
         if stop_on_first_proven is None:
             ekind = getattr(getattr(agent, "scope", None), "engagement_kind", "real")
@@ -460,15 +472,31 @@ class AssistantLoop:
         if self.focus:
             directives.append(f"OPERATOR FOCUS: concentrate on endpoint/param '{self.focus}'.")
         dblock = ("\n".join(directives) + "\n\n") if directives else ""
+        # Task 2: the structured probe-memory block, rendered with its OWN budget and
+        # placed BEFORE the transcript. This is additive -- the transcript tail above
+        # (its floor + head-fraction clip) is unchanged.
+        mblock = self._render_probe_memory()
+        mblock = (mblock + "\n\n") if mblock else ""
         return (
             f"AUTHORIZED TARGET (scope-locked): {target}\n"
             f"Findings proven: {self._proven} | leads: {self._leads} | identified-unproven: {len(self._unproven)}."
             f"{proven_note}\n\n"
             f"{dblock}"
+            f"{mblock}"
             f"=== ASSESSMENT TRANSCRIPT (your prior reasoning + real tool results) ===\n"
             f"{tail or '(nothing yet -- start by modeling the target)'}\n\n"
             f"Decide your next move. Emit exactly one ```tool block, or ask_operator, or state you are done."
         )
+
+    def _render_probe_memory(self) -> str:
+        """Render the structured probe memory (Task 2). Budgeted separately from the
+        transcript; never raises."""
+        try:
+            env = os.environ.get("PENTEST_PROBE_MEMORY_CHARS")
+            budget = max(400, int(env)) if env and env.strip().isdigit() else self._PROBE_MEMORY_CHARS
+            return self._probes.render(max_chars=budget)
+        except Exception:
+            return ""
 
     # -- execution (through the gated executor) ---------------------------
 
@@ -491,26 +519,40 @@ class AssistantLoop:
 
         status = exec_result.get("status", "unknown")
         # Record history entry (same shape the legacy loop + trajectory writers use).
+        # This is BOOKKEEPING, not the result: the action has already executed through
+        # the gated executor, so a failure here must NOT discard the observation or
+        # crash the turn (it previously propagated out of the loop silently -- a
+        # successful self_script then a history-writer error killed the whole run).
         try:
-            scope_key = (endpoint_scope_key(action.action_id, target, params)
-                         if is_dynamic_probe(action.action_id) else None)
-        except Exception:
-            scope_key = None
-        entry = {
-            "action_id": action.action_id, "status": status,
-            "endpoint_scope": scope_key,
-            "rejection_reason": exec_result.get("rejection_reason"),
-            "results": self.agent._history_results_for_store(exec_result.get("results", []))
-            if hasattr(self.agent, "_history_results_for_store") else exec_result.get("results", []),
-        }
-        self.agent.session_mgr.append_autonomous_history(entry)
+            try:
+                scope_key = (endpoint_scope_key(action.action_id, target, params)
+                             if is_dynamic_probe(action.action_id) else None)
+            except Exception:
+                scope_key = None
+            entry = {
+                "action_id": action.action_id, "status": status,
+                "endpoint_scope": scope_key,
+                "rejection_reason": exec_result.get("rejection_reason"),
+                "results": self.agent._history_results_for_store(exec_result.get("results", []))
+                if hasattr(self.agent, "_history_results_for_store") else exec_result.get("results", []),
+            }
+            self.agent.session_mgr.append_autonomous_history(entry)
+        except Exception as bk_exc:
+            # Surface it, but keep going -- the observation below is the real payload.
+            sys.stderr.write(f"[assistant_loop] non-fatal history-bookkeeping error for "
+                             f"{action.action_id}: {type(bk_exc).__name__}: {bk_exc}\n")
 
         if status != "success":
-            return (f"[{action.action_id} -> {status}] "
-                    f"{exec_result.get('rejection_reason') or exec_result.get('rejection_category') or ''}")
+            reason = exec_result.get("rejection_reason") or exec_result.get("rejection_category") or ""
+            # Task 2: a rejected/failed/timed-out probe is still a tested FACT about
+            # this field -- record it so the model doesn't blindly re-queue it.
+            self._record_probe(action, target, params,
+                               outcome=("rejected" if reason else status), observation=str(reason))
+            return f"[{action.action_id} -> {status}] {reason}"
 
         # Build + scrub observations (blind-lab boundary preserved).
         pieces = []
+        scrubbed_full = []
         for res in exec_result.get("results", []):
             stdout = res.get("stdout", "") or ""
             stderr = res.get("stderr", "") or ""
@@ -518,9 +560,54 @@ class AssistantLoop:
                 stdout = self.agent._scrub_lab_markers(stdout)
                 stderr = self.agent._scrub_lab_markers(stderr)
             self._obs_count += 1
+            scrubbed_full.append(stdout or stderr)
             snippet = self._clip_head_tail(stdout or stderr, self._snippet_budget(), 0.5)
             pieces.append(snippet)
+        # Task 2: fold this probe into the structured memory. The text passed in is
+        # ALREADY blind-scrubbed above; the ledger never scrubs and stores only
+        # distilled sets/counts (see core/assistant_memory.py).
+        full = "\n".join(r for r in scrubbed_full if r)
+        sig = self._parse_vuln_signal(full)
+        if sig is not None:
+            outcome = "confirmed" if sig.get("confirmed") else "negative"
+            vclass = str(sig.get("vuln_class") or action.action_id or "")
+        else:
+            outcome, vclass = "observed", (action.action_id or "")
+        self._record_probe(action, target, params, outcome=outcome, observation=full, vuln_class=vclass)
         return f"[{action.action_id} -> success]\n" + "\n".join(p for p in pieces if p)
+
+    @staticmethod
+    def _parse_vuln_signal(text: str) -> Optional[Dict[str, Any]]:
+        """Pull a probe's {"vuln_signal": {...}} (or a bare {"confirmed": ...}) line
+        out of its stdout, to decide the probe's outcome for the probe memory. Pure;
+        never raises."""
+        for line in (text or "").splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(obj, dict):
+                if isinstance(obj.get("vuln_signal"), dict):
+                    return obj["vuln_signal"]
+                if "confirmed" in obj:
+                    return obj
+        return None
+
+    def _record_probe(self, action: AssistantAction, target: str, params: Dict[str, Any],
+                      *, outcome: str, observation: str, vuln_class: Optional[str] = None) -> None:
+        """Defensive wrapper around the ledger: a reasoning aide must never crash a
+        turn, so a record failure is logged and swallowed."""
+        try:
+            self._probes.record(
+                action_id=action.action_id or "",
+                vuln_class=(vuln_class if vuln_class is not None else (action.action_id or "")),
+                target=target, params=params, outcome=outcome, observation=observation or "",
+            )
+        except Exception as exc:
+            sys.stderr.write(f"[assistant_loop] probe-memory record skipped: {type(exc).__name__}: {exc}\n")
 
     # -- findings ---------------------------------------------------------
 
@@ -826,6 +913,7 @@ class AssistantLoop:
         idle = 0
         steps = 0
         status = "exhausted"
+        crash_error: Optional[str] = None
         self._transcript.append(f"TARGET: {target} | start mode: {self.mode}")
         while steps < self.max_steps:
             # BUG 1: STOP NOW exits cleanly at the top of every turn (manual OR
@@ -840,28 +928,58 @@ class AssistantLoop:
                 self.agent.executor.current_turn_id = str(steps)
             except Exception:
                 pass
-            if self.mode == "manual":
-                # MANUAL: the operator drives step by step.
-                reply = self._ask_operator(
-                    f"MANUAL [{self.focus or 'no focus'}] > command "
-                    f"(/auto /run <tool> /hunt <class> /focus <ep> /status /confirm /stop, or ask):")
-                if reply is None:
-                    # No operator available (headless) -> fall through to autonomous.
-                    self.mode = "autonomous"
-                    steps -= 1
+            # NEVER DIE SILENTLY: a crash anywhere in a turn (LLM call, action
+            # extraction, a gated tool run, finding/bookkeeping, knowledge lookup)
+            # used to propagate straight out of run() -- on the CLI the harness then
+            # never wrote the trajectory or printed RESULT, and in the cockpit's
+            # background thread the exception surfaced nothing at all and the hunt
+            # just stopped ("no result, no error, no next turn", process gone). Every
+            # turn's work is now guarded: any exception is printed with a full
+            # traceback to stderr, recorded in the transcript + a terminal event, and
+            # ends the run gracefully with status="crashed" + the error on the result,
+            # so the operator and the harness always get something back. (This is a
+            # visibility/robustness net only -- it loosens NO safety gate; every
+            # action still went through CommandExecutor.execute_action.)
+            try:
+                if self.mode == "manual":
+                    # MANUAL: the operator drives step by step.
+                    reply = self._ask_operator(
+                        f"MANUAL [{self.focus or 'no focus'}] > command "
+                        f"(/auto /run <tool> /hunt <class> /focus <ep> /status /confirm /stop, or ask):")
+                    if reply is None:
+                        # No operator available (headless) -> fall through to autonomous.
+                        self.mode = "autonomous"
+                        steps -= 1
+                        continue
+                    if self._stop_check():     # a /api/stop sentinel may have unblocked the queue
+                        status = "stopped"
+                        break
+                    tok = self._dispatch_command(parse_operator_command(reply), target)
+                    if tok == "stop":
+                        status = "operator_stopped"
+                        break
                     continue
-                if self._stop_check():     # a /api/stop sentinel may have unblocked the queue
-                    status = "stopped"
+                # AUTONOMOUS: the free-reasoning hunt runs itself.
+                terminal, idle = self._autonomous_turn(target, idle)
+                if terminal is not None:
+                    status = terminal
                     break
-                tok = self._dispatch_command(parse_operator_command(reply), target)
-                if tok == "stop":
-                    status = "operator_stopped"
-                    break
-                continue
-            # AUTONOMOUS: the free-reasoning hunt runs itself.
-            terminal, idle = self._autonomous_turn(target, idle)
-            if terminal is not None:
-                status = terminal
+            except KeyboardInterrupt:
+                status = "interrupted"
+                self._transcript.append(f"\n--- TURN {steps}: interrupted by operator (KeyboardInterrupt) ---")
+                break
+            except Exception as exc:
+                tb = traceback.format_exc()
+                crash_error = f"{type(exc).__name__}: {exc}"
+                sys.stderr.write(f"\n[assistant_loop] turn {steps} CRASHED: {crash_error}\n{tb}\n")
+                sys.stderr.flush()
+                self._transcript.append(
+                    f"\n--- TURN {steps} CRASHED (run ended; see traceback) ---\n{crash_error}\n{tb}")
+                try:
+                    self._event("error", message=crash_error, traceback=tb, turn=steps)
+                except Exception:
+                    pass
+                status = "crashed"
                 break
 
         if steps >= self.max_steps and status == "exhausted":
@@ -873,6 +991,7 @@ class AssistantLoop:
             "mode": "assistant",
             "final_control_mode": self.mode,
             "steps_run": steps,
+            "error": crash_error,
             "findings_count": findings_count,
             "proven_findings": self._proven,
             "leads": self._leads,

@@ -46,6 +46,94 @@ def _root_cause(exc_text):
     return (lines[0][:200] if lines else "unknown browser failure")
 
 
+def _detector_confirms_execution(marker, detector_result):
+    """Whether an authored JS detector result is PROOF the injected payload EXECUTED.
+
+    A merely *truthy* detector value is NOT proof of execution. ``detector_js`` is
+    arbitrary JavaScript and is routinely (ab)used as a plain DOM / value-EXTRACTION
+    utility that has nothing to do with the payload running -- e.g.
+    ``document.querySelector('form[action="/post/comment"]').outerHTML`` (grabs a form),
+    ``document.querySelector('input[name="csrf"]').value`` (grabs a token),
+    ``document.title``, or ``document.body.innerHTML.includes('marker-never-injected')``
+    (a bare boolean). Treating any non-empty return as confirmed high-severity XSS is a
+    false positive: the detector expression ran without throwing, nothing was executed.
+
+    Confirm ONLY when the result carries back the unique MARKER canary that the benign
+    payload surfaces ON EXECUTION -- the model pollutes a DOM property / JS global with
+    the marker and the detector reads it back (the authoring contract's "reading a DOM
+    property/sink you polluted"). Guard against the marker appearing only as inert
+    REFLECTED markup (a raw-HTML dump of the page that happens to contain the literal,
+    non-executed payload text): that is reflection, not execution, so a result that looks
+    like HTML/markup does not confirm. Preferred execution oracles remain a fired JS
+    dialog or a console write carrying the marker (handled in ``_verdict``).
+    """
+    if not marker:
+        return False
+    result = str(detector_result)
+    if marker not in result:
+        return False
+    # Reflection guard: a result that looks like an HTML/markup blob may just be the
+    # inert reflected payload text, not an executed sentinel the detector read back.
+    if re.search(r"<[a-zA-Z/!][^>]*>", result):
+        return False
+    return True
+
+
+def _verdict(marker, dialogs, consoles, errors, detector, detector_ok, detector_result):
+    """Pure oracle: compute the vuln_signal from what ACTUALLY fired in the browser.
+
+    Factored out of ``run`` so the confirmation logic is unit-testable without Chromium
+    (see tests/test_browser_exec_verdict.py). Confirmation requires real evidence of the
+    injected payload EXECUTING -- a JS dialog that fired, the unique marker surfaced via
+    a dialog/console write, or a detector that read back the executed marker sentinel --
+    never merely "the detector expression ran and returned something non-empty".
+    """
+    # 1) The injected canary EXECUTED: it surfaced via a dialog or a console write. Both
+    #    channels only produce output when script actually RAN in the target origin.
+    if marker:
+        for d in dialogs:
+            if marker in (d.get("message") or ""):
+                return {"confirmed": True, "vuln_class": "xss", "severity": "high",
+                        "summary": "browser_exec: injected canary EXECUTED (script ran in the target origin).",
+                        "evidence": f"{d['type']} dialog message contained {marker!r}."}
+        for c in consoles:
+            if marker in c:
+                return {"confirmed": True, "vuln_class": "xss", "severity": "high",
+                        "summary": "browser_exec: injected canary EXECUTED (console write from the payload).",
+                        "evidence": f"console output contained {marker!r}."}
+
+    # 2) Any JS dialog firing is, by itself, script execution.
+    if dialogs:
+        d = dialogs[0]
+        return {"confirmed": True, "vuln_class": "xss", "severity": "high",
+                "summary": "browser_exec: a JavaScript dialog fired from the injected payload (script executed).",
+                "evidence": f"{d['type']} dialog: {str(d.get('message'))[:160]!r}."}
+
+    # 3) Detector: confirm ONLY when it carries back the unique marker sentinel the
+    #    payload writes on EXECUTION. A bare truthy value is a DOM-extraction utility,
+    #    not execution evidence (see _detector_confirms_execution) -- that was the
+    #    false-positive bug (grabbing a form's HTML / a CSRF token / document.title and
+    #    reporting confirmed high-severity XSS).
+    if detector and detector_ok and _detector_confirms_execution(marker, detector_result):
+        return {"confirmed": True, "vuln_class": "xss", "severity": "high",
+                "summary": ("browser_exec: the authored JS detector read back the injected marker "
+                            "sentinel in the target origin (payload executed)."),
+                "evidence": f"detector result carried the marker {marker!r}: {str(detector_result)[:160]!r}."}
+
+    # Non-finding. Surface what the detector returned (for the operator) but make clear a
+    # non-empty value is NOT a confirmation.
+    extra = ""
+    if detector and detector_ok and detector_result not in (None, "", False, 0):
+        extra = (f" The detector returned {str(detector_result)[:120]!r}, which is NOT proof of "
+                 f"execution: it confirms only when it returns the unique marker your payload writes "
+                 f"on execution, not raw DOM content or an extracted value.")
+    return {"confirmed": False, "vuln_class": "xss", "severity": "low",
+            "summary": ("browser_exec: payload did not execute (no dialog / marker / executed-sentinel "
+                        f"detector hit). {len(dialogs)} dialog(s), {len(consoles)} console line(s), "
+                        f"{len(errors)} page error(s)." + extra +
+                        " Adjust the injection context (HTML / attribute / JS-string / URL) or the sink trigger.")}
+
+
 def run(url, marker, detector, click_selector, timeout_ms, cookies=None, headers=None):
     try:
         from playwright.sync_api import sync_playwright
@@ -122,39 +210,11 @@ def run(url, marker, detector, click_selector, timeout_ms, cookies=None, headers
                "summary": f"browser_exec launch/navigation failed: {_root_cause(str(e))}"})
         return
 
-    # Oracle: a dialog firing, the marker surfaced in a dialog/console, or a truthy
-    # detector == the injected script EXECUTED in the target origin == XSS proven.
-    if marker:
-        for d in dialogs:
-            if marker in (d.get("message") or ""):
-                _emit({"confirmed": True, "vuln_class": "xss", "severity": "high",
-                       "summary": "browser_exec: injected canary EXECUTED (script ran in the target origin).",
-                       "evidence": f"{d['type']} dialog message contained {marker!r}."})
-                return
-        for c in consoles:
-            if marker in c:
-                _emit({"confirmed": True, "vuln_class": "xss", "severity": "high",
-                       "summary": "browser_exec: injected canary EXECUTED (console write from the payload).",
-                       "evidence": f"console output contained {marker!r}."})
-                return
-
-    if dialogs:
-        d = dialogs[0]
-        _emit({"confirmed": True, "vuln_class": "xss", "severity": "high",
-               "summary": "browser_exec: a JavaScript dialog fired from the injected payload (script executed).",
-               "evidence": f"{d['type']} dialog: {str(d.get('message'))[:160]!r}."})
-        return
-
-    if detector and detector_ok and detector_result:
-        _emit({"confirmed": True, "vuln_class": "xss", "severity": "high",
-               "summary": "browser_exec: the authored JS detector returned truthy in the target origin.",
-               "evidence": f"detector result: {str(detector_result)[:160]!r}."})
-        return
-
-    _emit({"confirmed": False, "vuln_class": "xss", "severity": "low",
-           "summary": ("browser_exec: payload did not execute (no dialog / marker / detector hit). "
-                       f"{len(dialogs)} dialog(s), {len(consoles)} console line(s), {len(errors)} page error(s). "
-                       "Adjust the injection context (HTML / attribute / JS-string / URL) or the sink trigger.")})
+    # Oracle (verdict computed HERE from what actually fired, never asserted by the
+    # model): a dialog firing, the marker surfaced in a dialog/console, or a detector
+    # that read back the executed marker sentinel == the injected script EXECUTED in the
+    # target origin == XSS proven. A merely truthy detector is NOT execution evidence.
+    _emit(_verdict(marker, dialogs, consoles, errors, detector, detector_ok, detector_result))
 
 
 def main(argv=None):
