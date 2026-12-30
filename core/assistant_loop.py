@@ -64,8 +64,14 @@ specific hypothesis, design a control-vs-attack test, and CONFIRM with objective
 restricted to a catalog of vuln classes and you are NOT forced into a fixed output schema.
 
 HOW TO ACT:
-- Think out loud freely. When you want to DO something, emit ONE fenced ```tool block with a compact JSON
-  object. Prose outside the block is fine and shown to the operator.
+- LEAD every acting turn with ONE fenced ```tool block (a compact JSON object): put it at the TOP of your
+  reply, BEFORE any prose, then explain your reasoning AFTER it. Your reply can be CLIPPED if it runs long,
+  so if you bury the block under paragraphs of analysis it may be cut off and the whole turn wasted -- the
+  action must come first. Prose outside the block is fine and shown to the operator; keep any analysis that
+  precedes the block short, or move it below the block.
+- Each turn, produce exactly ONE of: a ```tool block, a record_finding/record_unproven block, or
+  ask_operator. Do NOT spend an entire turn reasoning with no block -- if you are still thinking, emit your
+  best next probe anyway (e.g. fetch_content to actually READ a page) instead of stopping at analysis.
 - Available tools (request any on demand; none is mandatory):
     {"action":"<engine>", ...params}   run a typed engine. Engines: xxe_probe, ssrf_probe (set
         "oob":true for blind SSRF/XXE with no in-band marker), raw_http, race_probe, browser_exec,
@@ -278,6 +284,21 @@ class AssistantLoop:
     executor, blind scrub, and confirmation rigor."""
 
     IDLE_PAUSE_TURNS = 2
+    # OB-1b (2026-12-30): output-token budget for one autonomous reasoning turn. Raised
+    # from 3072 after the OB-1 live run (logs/run_20261230_194119.log) showed the model
+    # has two modes: when it leads with the tool block it finishes in ~30-260 tokens, but
+    # when it drops into an end-game "let me analyze the situation" monologue it blew past
+    # 3072 and was CUT OFF mid-analysis (turns 14/16/17, ~3072 tok each, no block) -- which
+    # at temperature 0 it then repeated identically -> idle_paused. The nudge alone could
+    # not shift that greedy decode; the model needs enough budget to actually REACH a block
+    # after its characteristically long reasoning. 8192 sits comfortably above the 3072
+    # point where the analysis was still ramping up (building an enumerated findings list),
+    # with headroom, without an unbounded ceiling. Cost/latency: OpenRouter bills ACTUAL
+    # generated tokens, not this ceiling, so concise block-first turns (the vast majority)
+    # cost exactly as before; only a ballooning turn now spends more -- which is the point
+    # (reach a block instead of dying at the cap). Worst case a runaway turn costs/takes
+    # ~2.7x the tokens/time of the old cap, bounded here rather than unbounded.
+    AUTONOMOUS_MAX_NEW_TOKENS = 8192
     # Transcript retention floor (chars). The ACTUAL budget scales with the active
     # backend's context window (see _transcript_budget) -- DC-2 made the legacy
     # planner context-aware; assistant mode now inherits the same policy so an
@@ -961,12 +982,16 @@ class AssistantLoop:
 
     def _autonomous_turn(self, target: str, idle: int) -> "tuple[Optional[str], int]":
         """One free-reasoning turn. Returns (terminal_status_or_None, new_idle)."""
-        raw = self.chat.generate_raw(prompt=self._build_prompt(target), max_new_tokens=3072,
+        raw = self.chat.generate_raw(prompt=self._build_prompt(target),
+                                     max_new_tokens=self.AUTONOMOUS_MAX_NEW_TOKENS,
                                      system_prompt=self._system_prompt()) or ""
         try:
-            reasoning = getattr(self.chat._get_llm_router(), "last_reasoning", None)
+            _router = self.chat._get_llm_router()
+            reasoning = getattr(_router, "last_reasoning", None)
+            finish_reason = getattr(_router, "last_finish_reason", None)
         except Exception:
             reasoning = None
+            finish_reason = None
         self._transcript.append(f"\n--- turn (assistant) ---\n" + (raw.strip() or "(no content)"))
         if reasoning and reasoning.strip() and reasoning.strip() not in raw:
             self._transcript.append(f"[reasoning] {reasoning.strip()[:1200]}")
@@ -976,6 +1001,32 @@ class AssistantLoop:
         if not actions or asked:
             idle += 1
             q = next((a.question for a in actions if a.kind == "ask_operator" and a.question), None)
+            # OB-1 (2026-12-30): the model produced NO runnable block this turn (pure
+            # over-deliberation -- NOT a deliberate ask_operator). Append a self-
+            # correction NUDGE to the transcript so the NEXT turn's prompt steers it to
+            # ACT. This is the chosen truncation response: re-prompt (the nudge rides
+            # the transcript into _build_prompt) rather than silently bumping the token
+            # cap. It is strictly more robust than a bigger cap because (a) it also
+            # BREAKS the deterministic identical-repeat that produced the idle_paused --
+            # the prompt is no longer byte-identical between turns -- and (b) it works
+            # however verbose the model is, instead of merely lowering truncation odds.
+            # When finish_reason=="length" the reply was CUT OFF before any block, so
+            # the nudge says exactly that and tells the model to lead with the block.
+            # Loop/prompt level only: no gate, executor or confirmation path is touched.
+            if not actions:
+                if (finish_reason or "").lower() == "length":
+                    nudge = ("[loop] Your previous reply was CUT OFF at the token limit BEFORE you emitted "
+                             "any tool block, so nothing ran. Put the action FIRST this time: open your reply "
+                             "with ONE fenced `tool` JSON block at the very top, BEFORE any reasoning, and "
+                             "keep the prose short so the block is never clipped. If you truly have nothing "
+                             "left to test, emit a record_unproven block with your manual_steps/runbook.")
+                else:
+                    nudge = ("[loop] You reasoned but proposed NO runnable action, so this turn did nothing. "
+                             "Emit ONE fenced `tool` JSON block NOW (put it FIRST, reasoning after) -- e.g. "
+                             "fetch_content to actually READ a page you are reasoning about. If you genuinely "
+                             "have nothing left to test, emit a record_unproven block with your "
+                             "manual_steps/runbook, or ask_operator.")
+                self._transcript.append(f"\n--- loop ---\n{nudge}")
             if asked or idle >= self.IDLE_PAUSE_TURNS:
                 reply = self._ask_operator(q or "No runnable action proposed. Steer me, paste a "
                                                 "result, or a command (/run /auto /manual /stop):")

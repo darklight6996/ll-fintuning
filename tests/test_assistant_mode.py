@@ -528,5 +528,103 @@ def test_recon_prepass_graceful_when_engines_absent():
     assert "SITE MAP" not in loop._build_prompt("http://h.example/")
 
 
+# ---------------------------------------------------------------------------
+# OB-1 (2026-12-30): over-deliberation idle_paused. Reproduces turns 8-9 of
+# logs/run_20261230_190658.log -- the model burned its whole token budget on prose
+# and was TRUNCATED (finish_reason="length") BEFORE emitting any tool block, so
+# extract_actions() found nothing; the loop re-prompted IDENTICALLY, the model
+# repeated the same truncated monologue, and two empty turns -> idle_paused. The fix
+# (prompt/loop level only) is: capture finish_reason, and on an empty turn append a
+# truncation-aware self-correction NUDGE to the transcript so the NEXT turn's prompt
+# steers the model to lead with the tool block AND is no longer byte-identical.
+# ---------------------------------------------------------------------------
+
+class _TruncChat:
+    """Always returns the SAME long reasoning with NO tool block, reporting it was
+    cut off at the token cap (finish_reason='length') -- the exact failure shape."""
+    PROSE = ("The search param reflects into an AngularJS template, so I must escape the "
+             "sandbox without using any string literal. The controller binds `value` via "
+             "$parse, which means ... the key is 'search', not the user input. Unless... the")
+    def __init__(self, finish_reason="length"):
+        self.calls = []
+        self._fr = finish_reason
+    def generate_raw(self, prompt, max_new_tokens=None, system_prompt=None, **k):
+        self.calls.append(prompt)
+        return self.PROSE
+    def _get_llm_router(self):
+        r = type("R", (), {})()
+        r.last_reasoning = None
+        r.last_finish_reason = self._fr
+        return r
+
+
+def test_ob1_truncated_no_block_turn_emits_truncation_aware_nudge():
+    loop = AssistantLoop(_agent(), _benign_registry(), _TruncChat(), advisor=_Advisor(),
+                         max_steps=5, operator_io=None)
+    status, idle = loop._autonomous_turn("http://h.example/", 0)
+    assert status is None and idle == 1                        # first empty turn: not paused yet
+    tail = loop._transcript[-1]
+    assert "--- loop ---" in tail and "CUT OFF" in tail        # truncation-aware nudge was emitted
+    assert "FIRST" in tail                                     # tells the model to lead with the block
+
+
+def test_ob1_non_truncated_empty_turn_emits_generic_act_nudge():
+    # finish_reason != "length": the model chose to stop at analysis (not cut off).
+    loop = AssistantLoop(_agent(), _benign_registry(), _TruncChat(finish_reason="stop"),
+                         advisor=_Advisor(), max_steps=5, operator_io=None)
+    loop._autonomous_turn("http://h.example/", 0)
+    tail = loop._transcript[-1]
+    assert "--- loop ---" in tail and "NO runnable action" in tail
+    assert "CUT OFF" not in tail                               # not the truncation variant
+
+
+def test_ob1_second_identical_truncation_does_not_silently_repeat():
+    chat = _TruncChat()
+    loop = AssistantLoop(_agent(), _benign_registry(), chat, advisor=_Advisor(),
+                         max_steps=5, operator_io=None)
+    s1, i1 = loop._autonomous_turn("http://h.example/", 0)     # idle->1, nudge #1
+    s2, i2 = loop._autonomous_turn("http://h.example/", i1)    # idle->2 >= IDLE_PAUSE_TURNS
+    assert s1 is None and s2 == "idle_paused"
+    # a nudge is emitted for EACH empty turn (visible, not silent) ...
+    nudges = [t for t in loop._transcript if t.startswith("\n--- loop ---")]
+    assert len(nudges) == 2
+    # ... and the 2nd turn's prompt is NOT byte-identical to the 1st -- the nudge rode
+    # the transcript into _build_prompt, breaking the deterministic repeat that caused
+    # the original idle_paused.
+    assert chat.calls[1] != chat.calls[0]
+    assert "CUT OFF" in chat.calls[1]                          # the nudge reached the next prompt
+
+
+def test_ob1_end_to_end_run_pauses_visibly_with_nudge_not_silent():
+    # Equivalent to the live failure: headless run, model only ever over-deliberates.
+    chat = _TruncChat()
+    loop = AssistantLoop(_agent(), _benign_registry(), chat, advisor=_Advisor(),
+                         max_steps=6, operator_io=None)
+    res = loop.run("http://h.example/")
+    assert res["status"] == "idle_paused"
+    assert any(t.startswith("\n--- loop ---") for t in loop._transcript)   # nudge present in the run
+
+
+def test_ob1_llm_service_exposes_finish_reason_length_on_truncation(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-x")
+    monkeypatch.setenv("OPENROUTER_MODEL", "deepseek/x")
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    from core.services.llm_service import LLMService
+    svc = LLMService(verbose=False)
+
+    class _Resp:
+        def read(self):
+            return json.dumps({"choices": [{"finish_reason": "length",
+                               "message": {"content": "partial reasoning, no tool block yet"}}]}).encode()
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _Resp())
+    out = svc.generate("p")
+    assert out == "partial reasoning, no tool block yet"
+    assert svc.last_finish_reason == "length"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

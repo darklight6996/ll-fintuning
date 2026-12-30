@@ -443,10 +443,10 @@ class CommandExecutor:
             # the GLOBAL per-action_id cap. Still strictly safety-preserving: it
             # only ever rejects, and the first attempt in each scope is allowed.
             from core.action_contract import (
-                is_dynamic_probe, endpoint_scope_key, PER_ENDPOINT_RETRY_CAP,
+                is_dynamic_probe, call_fingerprint_key, PER_ENDPOINT_RETRY_CAP,
             )
             if is_dynamic_probe(action_id):
-                this_scope = endpoint_scope_key(
+                this_scope = call_fingerprint_key(
                     action_id,
                     getattr(proposal, "target", None),
                     getattr(proposal, "parameters", None),
@@ -465,10 +465,12 @@ class CommandExecutor:
                         "results": [],
                         "approval_record": {"policy": approval_policy, "timestamp": time.time(), "approved_by": None},
                         "rejection_reason": (
-                            f"Per-endpoint retry budget exhausted: {prior_attempts_scoped}/"
-                            f"{scope_cap} prior attempt(s) for action '{action_id}' against "
-                            f"THIS endpoint/param. Try a DIFFERENT endpoint or parameter -- "
-                            f"the engine is still available elsewhere."
+                            f"Retry budget exhausted: this EXACT call (action '{action_id}' with "
+                            f"this same payload/target) has already been attempted "
+                            f"{prior_attempts_scoped}/{scope_cap} times and failed the same way. "
+                            f"Re-sending the identical request will not help -- CHANGE the payload/"
+                            f"value (a different payload gets its own fresh budget), or try a "
+                            f"different endpoint/parameter."
                         ),
                         "rejection_category": "retry_budget_exhausted",
                     }

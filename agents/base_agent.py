@@ -2279,9 +2279,9 @@ class BaseAgent:
                 # Gate 0 can count a dynamic probe's retries against THIS
                 # endpoint/param only (not globally by action_id). None for
                 # non-dynamic actions, which keep the global cap.
-                from core.action_contract import is_dynamic_probe, endpoint_scope_key
+                from core.action_contract import is_dynamic_probe, call_fingerprint_key
                 endpoint_scope = (
-                    endpoint_scope_key(proposal.action_id, proposal.target, proposal.parameters)
+                    call_fingerprint_key(proposal.action_id, proposal.target, proposal.parameters)
                     if is_dynamic_probe(proposal.action_id) else None
                 )
                 history_entry = {
