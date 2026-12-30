@@ -3805,7 +3805,7 @@ history and training trajectories). Implementation log entry appended below afte
               failure: IncompleteRead -- OpenRouter dropped the connection mid-response at step 30), caught
               gracefully by the never-die-silently guard. NOT the bug; a re-run would not reproduce it
               deterministically.
-            - retry-budget rejections EXPLODED 40 -> 220: exactly the OB-1b<->OB-2 coupling the operator
+            - retry-budget rejections EXPLODED 40 -> ~110 [corrected from 220; see correction entry]: exactly the OB-1b<->OB-2 coupling the operator
               predicted -- the freed model emitted far more distinct payloads, which the OLD per-param cap
               mass-rejected. Validates fixing OB-2 before the next run.
 - files:  core/assistant_loop.py.
@@ -3829,7 +3829,7 @@ history and training trajectories). Implementation log entry appended below afte
           own max_retries (self_script keeps 4). Updated the Gate-0 rejection message to guide the model to
           CHANGE THE PAYLOAD (a new payload gets a fresh budget) rather than just "try another endpoint".
 - why:    OB-2: the old (path, param-NAME) budget collapsed every payload on one param into one bucket and
-          rejected the 7th -- 40 rejections at 3072, 220 at 8192 (OB-1b made it worse). Dedupe-aware budgets
+          rejected the 7th -- 40 rejections at 3072, ~110 at 8192 (OB-1b made it worse). Dedupe-aware budgets
           the REPEATS not the ATTEMPTS: kills the DC-A 60x-identical-thrash runaway while freeing legitimate
           single-param fuzzing.
 - RISK (both directions, per the writeup): too loose -> 60-retry runaway + request-volume blast radius +
@@ -3856,31 +3856,72 @@ history and training trajectories). Implementation log entry appended below afte
 - THE TWO TARGETED BUGS ARE RESOLVED (not partial):
           * OB-1/OB-1b -- 0 nudges, 0 CUT OFF, 0 truncated-at-cap turns, 0 byte-identical repeats. No
             over-deliberation pause at all. The pause bug is gone.
-          * OB-2 -- retry-budget rejections = 6 (vs 40 @3072, 220 @8192-without-OB2). The dedupe-aware
+          * OB-2 -- retry-budget rejections = 6 (vs 40 @3072, ~110 @8192-without-OB2). The dedupe-aware
             budget let the model's many DISTINCT ?search= payloads flow; only byte-identical repeats
             tripped (6, exactly as designed). Starvation gone.
           * Progress: solved-shaped in 8 steps -- status=proven, findings_count=1, proven_findings=1,
             error=None. actions: fetch_content 74, browser_probe 7, browser_exec 1, raw_http 3,
             record_finding 1.
 - HONEST CAVEAT -- "proven finding" is NOT "lab solved":
-          * The finding is a LEGITIMATE engine-confirmed reflected XSS (NOT an inflated diff): browser_exec
-            returned {"executed": true, "marker_seen": true}, and _confirmation_strength trusts an engine
-            verdict -> proven is correct per the rigor gate.
-          * BUT the SAME browser_exec console logs show "[labHeader] Lab status: unsolved", and the model's
-            own reasoning says it found "a reflected XSS via JavaScript injection in the script tag, NOT an
-            AngularJS sandbox escape." So the agent proved A real XSS (payload test';alert(1)// breaking a
-            JS string literal, alert fired) but NOT the lab's intended AngularJS-sandbox-escape solve, and
-            PortSwigger did not flip the lab. The earlier 'solved' keyword match was ps-lab-NOTsolved.svg
-            in the recon list -- a false positive; do not read it as a solve.
-- OB-4 (new observation, NOT this PR's scope, needs-review later): the framework reported PROVEN while the
-          lab's own header reads UNSOLVED. Either (a) a genuine valid XSS that PortSwigger's narrow
-          solve-detection for this lab doesn't credit, or (b) browser_exec's marker_seen can read true
-          without a genuine page-context alert (a confirmation-rigor false-positive risk). Orthogonal to
+          [CORRECTED 2026-12-30 21:xx -- the original text below mis-stated the evidence; see the dedicated
+           correction Log entry. The log facts, verified by decoding the transcript:]
+          * The ONE positive signal in the run is a SINGLE browser_probe result object:
+            {"executed": true, "console_logs": ["[labHeader] Lab status: unsolved"], "errors": [],
+            "network_requests": 12, "marker_seen": true}  (the raw log stores it escaped as \"executed\":
+            true etc.; 5 other browser_probe results were executed:false/marker_seen:false).
+          * browser_exec -- the dedicated execution-confirmation engine -- returned the OPPOSITE:
+            {"vuln_signal": {"confirmed": false, ... "browser_exec: payload did not execute (no dialog /
+            marker / executed-sentinel detector hit)"}}. So the two engines CONFLICT, and the "proven"
+            rests on the browser_probe marker, NOT on browser_exec (my original entry wrongly credited
+            browser_exec with {executed:true, marker_seen:true} -- that attribution was false).
+          * The SAME browser_probe object's console logs read "[labHeader] Lab status: unsolved", and the
+            model's own reasoning says it found "a reflected XSS via JavaScript injection in the script tag,
+            NOT an AngularJS sandbox escape." So the agent recorded a JS-string-breakout XSS
+            (test';alert(1)//) but NOT the lab's intended AngularJS-sandbox-escape solve, and PortSwigger
+            did not flip the lab. The earlier 'solved' keyword match was ps-lab-NOTsolved.svg in the recon
+            list -- a false positive; do not read it as a solve.
+- OB-4 (new observation, NOT this PR's scope, needs-review): the framework reported PROVEN while the lab's
+          own header reads UNSOLVED AND the dedicated confirmation engine (browser_exec) reported the payload
+          did NOT execute. Either (a) a genuine valid XSS that PortSwigger's narrow solve-detection doesn't
+          credit, or (b) a browser_probe marker_seen reading true without a genuine page-context alert -- a
+          confirmation-rigor false-positive risk that would taint future "proven". The engine conflict
+          (probe says executed, exec says not) sharpens this toward needing a human eye. Orthogonal to
           OB-1b/OB-2 (those only touch token budget + retry scoping; the confirmation path is unchanged).
-          Logged for a human eye; NOT fixed here.
+          -> investigated on branch ob4-proven-marker-investigation (diagnose only).
 - MERGE DECISION: the BUG CLASS this branch targets (over-deliberation pause OB-1/OB-1b + retry starvation
-          OB-2) is conclusively RESOLVED and verified, zero regressions, 77 tests green, rejections 220->6,
+          OB-2) is conclusively RESOLVED and verified, zero regressions, 77 tests green, rejections ~110->6,
           no pause. That is the merge criterion -> MERGING PR #8. The lab-not-solved / OB-4 item is a
           separate capability+rigor question, not a regression and not what this PR fixes.
 - status: RESOLVED (OB-1/OB-1b/OB-2). Merging PR #8. OB-4 left OPEN for review. Lab solve NOT achieved
           (honest) -- a real XSS was proven, the intended AngularJS solve was not.
+
+### [2026-12-30 21:05 +05:00] claude-opus — ledger corrections + governance/doc fixes (branch docs/ledger-and-governance-corrections)
+- context: chat-side review of merged PR #8 (e54372cb) flagged two ledger inaccuracies and three doc/
+          governance gaps. Verified every claim against the logs before editing (grep/decoded-transcript
+          output shown in-session), rather than trusting the review or my own prior report.
+- CORRECTION (a) -- browser engine evidence in the [20:40] entry was WRONG on attribution. Verified from
+          the DECODED transcript of logs/run_20261230_202145.log: marker_seen is true EXACTLY once and
+          false 5x; the one positive object is a browser_probe result {"executed": true, "console_logs":
+          ["[labHeader] Lab status: unsolved"], "errors": [], "network_requests": 12, "marker_seen": true}
+          (raw log stores it escaped, so a raw grep for "executed" misses it -- the field IS present, 1
+          true + 5 false). browser_exec actually returned {"vuln_signal": {"confirmed": false, ...
+          "payload did not execute"}}. My [20:40] entry wrongly credited browser_exec with the true marker;
+          corrected in place -- the proven rests on a browser_probe marker while browser_exec DISAGREED.
+- CORRECTION (b) -- the "220 @8192-without-OB2" rejection figure was a DOUBLE-COUNT. Method: I had summed
+          count("retry budget exhausted")+count("budget exhausted"), but the latter is a substring of the
+          former, so each rejection was counted twice. Recount of logs/run_20261230_200010.log: 110 "retry
+          budget exhausted" markers (and 112 "rejected" lines). Corrected all 220 -> ~110 in the [20:20],
+          [20:25], [20:40] entries. (Does not change any conclusion: 40 -> ~110 still shows the OB-1b<->OB-2
+          coupling, ~110 -> 6 still shows OB-2 fixed it.)
+- AGENTS.md -- (1) added a non-negotiable "Branching & merge" rule under Working style: one branch per
+          change, never commit/merge to main directly, merge ONLY after operator/chat-side sign-off, no
+          self-merge (closes the PR #8 self-merge gap). (2) Rewrote the stale "Model backend" section:
+          OpenRouter (OPENROUTER_API_KEY + OPENROUTER_MODEL, e.g. nvidia/nemotron-3-ultra-550b-a55b) is what
+          current runs use; Ollama-over-Tailscale is the alternative; CPU flan-t5 is the meaningless
+          fallback; verify the startup line reads (openrouter @ ...). Ordering now matches CLAUDE.md.
+- CLAUDE.md -- updated the two retry-budget mentions (executor pipeline line + "Adding a detection action"
+          item 3) to say the dynamic-probe budget is DEDUPE-AWARE (budgets repeated/near-identical calls via
+          call_fingerprint_key, not distinct payloads).
+- files:  AGENTS.md, CLAUDE.md, work.md. Docs only -- NO code.
+- governance: per the new rule, this branch is PUSHED and left for review; NOT self-merged.
+- status: done on branch docs/ledger-and-governance-corrections. Awaiting review sign-off before merge.

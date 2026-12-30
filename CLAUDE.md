@@ -49,7 +49,7 @@ The repo's `.venv` is a Windows venv. Under WSL, use an environment outside the 
 - **Assistant mode (default):** `core/assistant_loop.py`. The model reasons in free text, and tool calls are extracted forgivingly. The operator steers with `/run`, `/auto`, `/manual`, `/hunt`, `/confirm` and similar. It starts manual when an operator is attached and autonomous when headless.
 - **Legacy planner (`--legacy-planner`):** `core/ai_planner.py` driven by `BaseAgent.run_autonomous()`. It emits strict JSON, one action per step, and keeps the suspicion-before-firing gate that assistant mode relaxes by explicit operator authorization.
 
-Both send every action through `CommandExecutor.execute_action()`: registry and typed-param validation, scope, policy, retry budget, argv build (no shell), risk-tier approval, then execution behind `core/egress_proxy.py`. New features, including GUI ones, must use this path and never call a runner directly.
+Both send every action through `CommandExecutor.execute_action()`: registry and typed-param validation, scope, policy, retry budget (dedupe-aware for dynamic probes — budgets repeated/near-identical calls, not distinct payloads; see `call_fingerprint_key`), argv build (no shell), risk-tier approval, then execution behind `core/egress_proxy.py`. New features, including GUI ones, must use this path and never call a runner directly.
 
 Risk tiers: 0 is observational and automatic; 1 is sensitive or high-volume and automatic only on labs; 2 is dangerous and needs human approval everywhere, unless a lab run opts in with `PENTEST_LAB_AUTO_APPROVE_DANGEROUS=1` or `PENTEST_LAB_AUTO_APPROVE=1`. Unclassifiable actions fall to Tier 2. `run_target.py` exits if either flag, or `PENTEST_TARGET_KIND=lab`, is set.
 
@@ -60,7 +60,7 @@ Risk tiers: 0 is observational and automatic; 1 is sensitive or high-volume and 
 Action definitions and builders live in `agents/common/*_authoring.py`; the subprocess runners that compute the verdict live in `core/tools/`. For `bug_bounty`, a new action must be wired in all of these places:
 1. `registry.register(DEFN, builder)` in **both** `agents/bug_bounty/actions.py` (whole-domain) and `agents/bug_bounty/single_host_mode.py` (used when `Scope.single_host_only` is set, as the lab harness, `run_target.py` and the GUI do), plus the latter's action-to-phase map. Omitting the builder makes the executor reject every call.
 2. The dispatch in `agents/bug_bounty/fact_extractors.py::extract_facts`.
-3. `DYNAMIC_PROBE_ACTIONS` in `core/action_contract.py`, if retries should be budgeted per endpoint rather than globally.
+3. `DYNAMIC_PROBE_ACTIONS` in `core/action_contract.py`, if retries should be budgeted per distinct call (dedupe-aware: action + payload fingerprint, via `call_fingerprint_key`, so a byte-identical repeat trips the cap but distinct payloads each get a fresh budget) rather than globally by `action_id`.
 
 ### GUI
 `gui/session.py` holds the logic and is tested without FastAPI. `gui/server.py` is a thin REST/WebSocket layer, and `gui/static/index.html` is a single page with no build step. Approval, traffic and process-kill hooks are callbacks injected into `CommandExecutor`.
