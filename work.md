@@ -3695,3 +3695,21 @@ history and training trajectories). Implementation log entry appended below afte
           line-shifted; my added lines clean).
 - status: done on branch fix/ob1-over-deliberation-pause (off main 5ba9953a). Independent of the docs
           branch. Next: re-run the AngularJS lab end-to-end to confirm it no longer idle-pauses there.
+- verify: LIVE re-run logs/run_20261230_194119.log (fresh AngularJS lab 0a6f004b..., OpenRouter/nemotron
+          confirmed, lab opt-in). IMPROVED, NOT eliminated -- honest partial success:
+          + ran 16 steps (vs 8 pre-fix); real engines throughout (fetch_content, browser_exec incl. a
+            CORRECT AngularJS sandbox-escape payload {{[].constructor.constructor('alert(1)')()}} at
+            turn 15, emitted right after a nudge); the nudge fired 3x and demonstrably recovered the
+            model mid-run (turn 14 truncated-prose -> nudge -> turn 15 acted).
+          - STILL ended idle_paused at step 16 (0 findings). Residual cause: nemotron is pathologically
+            verbose -- it kept emitting ~13.5KB of reasoning and TRUNCATING at max_new_tokens=3072 before
+            any block (3 "CUT OFF" nudges). At temperature 0, turns 16 & 17 were BYTE-IDENTICAL 13,479-char
+            monologues: a single appended nudge line does not shift greedy decode when the rest of the huge
+            prompt is unchanged -> repeat -> pause. Re-prompt is necessary-but-INSUFFICIENT for this model.
+          - Plus a SEPARATE issue surfaced: 40 per-endpoint retry-budget rejections, all fetch_content on
+            the ONE 'search' param (6/6, 7/6, 8/6...). PR #6's per-endpoint cap keys on endpoint/param not
+            payload, so a reflected-XSS lab (every test = a new payload on the same param) burns turns on
+            rejections. Tension between #6 and iterative single-param testing.
+          Follow-ups logged in logs/BACKLOG.md: OB-1b (ALSO raise the autonomous-turn max_new_tokens -- the
+          other "pick one" option -- and/or make the nudge dominate the decode) and OB-2 (per-endpoint cap
+          too low for single-param labs). NOT starting either without operator go-ahead.
