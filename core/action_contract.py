@@ -129,6 +129,18 @@ DYNAMIC_PROBE_ACTIONS = frozenset({
     # page A, then page B, ...): its retry budget must be scoped per-endpoint so
     # reading one page can't exhaust it for the next.
     "fetch_content",
+    # The typed per-PARAMETER confirmation probes. Each tests ONE endpoint+param
+    # (xss_probe a reflected/stored sink, sqli_probe an injection point,
+    # idor_probe an object reference), and an agent legitimately runs them against
+    # MANY endpoints/params across a run -- exactly the DC-A case. They ship with
+    # max_retries=1, so under the GLOBAL per-action_id cap the FIRST attempt on
+    # any one param exhausted the engine for the ENTIRE run (observed live
+    # 2026-12-30: one xss_probe on /post/comment globally blocked every later
+    # xss_probe on the /search param -- the strongest lead of the run -- and the
+    # model then re-proposed it 60x, each instantly rejected). Scoping them
+    # per-(endpoint,param) gives each a fresh budget, so confirming one param
+    # never removes the engine for the next.
+    "xss_probe", "sqli_probe", "idor_probe",
 })
 
 # Per-(action, endpoint/param) retry cap for dynamic probes. Deliberately higher
