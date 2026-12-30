@@ -284,6 +284,21 @@ class AssistantLoop:
     executor, blind scrub, and confirmation rigor."""
 
     IDLE_PAUSE_TURNS = 2
+    # OB-1b (2026-12-30): output-token budget for one autonomous reasoning turn. Raised
+    # from 3072 after the OB-1 live run (logs/run_20261230_194119.log) showed the model
+    # has two modes: when it leads with the tool block it finishes in ~30-260 tokens, but
+    # when it drops into an end-game "let me analyze the situation" monologue it blew past
+    # 3072 and was CUT OFF mid-analysis (turns 14/16/17, ~3072 tok each, no block) -- which
+    # at temperature 0 it then repeated identically -> idle_paused. The nudge alone could
+    # not shift that greedy decode; the model needs enough budget to actually REACH a block
+    # after its characteristically long reasoning. 8192 sits comfortably above the 3072
+    # point where the analysis was still ramping up (building an enumerated findings list),
+    # with headroom, without an unbounded ceiling. Cost/latency: OpenRouter bills ACTUAL
+    # generated tokens, not this ceiling, so concise block-first turns (the vast majority)
+    # cost exactly as before; only a ballooning turn now spends more -- which is the point
+    # (reach a block instead of dying at the cap). Worst case a runaway turn costs/takes
+    # ~2.7x the tokens/time of the old cap, bounded here rather than unbounded.
+    AUTONOMOUS_MAX_NEW_TOKENS = 8192
     # Transcript retention floor (chars). The ACTUAL budget scales with the active
     # backend's context window (see _transcript_budget) -- DC-2 made the legacy
     # planner context-aware; assistant mode now inherits the same policy so an
@@ -967,7 +982,8 @@ class AssistantLoop:
 
     def _autonomous_turn(self, target: str, idle: int) -> "tuple[Optional[str], int]":
         """One free-reasoning turn. Returns (terminal_status_or_None, new_idle)."""
-        raw = self.chat.generate_raw(prompt=self._build_prompt(target), max_new_tokens=3072,
+        raw = self.chat.generate_raw(prompt=self._build_prompt(target),
+                                     max_new_tokens=self.AUTONOMOUS_MAX_NEW_TOKENS,
                                      system_prompt=self._system_prompt()) or ""
         try:
             _router = self.chat._get_llm_router()
