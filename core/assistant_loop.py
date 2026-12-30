@@ -666,6 +666,13 @@ class AssistantLoop:
                 "results": self.agent._history_results_for_store(exec_result.get("results", []))
                 if hasattr(self.agent, "_history_results_for_store") else exec_result.get("results", []),
             }
+            # OB-4: stamp execution-engine entries (browser_exec/OOB) with a
+            # payload-agnostic endpoint scope + the engine's OWN confirmed verdict, so
+            # _record_finding's corroboration gate can tell a real engine confirmation
+            # from the model's prose. No-op for every other action.
+            if hasattr(self.agent, "_execution_history_fields"):
+                entry.update(self.agent._execution_history_fields(
+                    action.action_id, target, params, exec_result.get("results", [])))
             self.agent.session_mgr.append_autonomous_history(entry)
         except Exception as bk_exc:
             # Surface it, but keep going -- the observation below is the real payload.
@@ -781,8 +788,30 @@ class AssistantLoop:
         source = str(payload.get("source") or "self_script")
         sig = {"confirmed": True, "vuln_class": vuln_class, "severity": payload.get("severity", "medium"),
                "summary": summary, "evidence": evidence}
+        # OB-4: the engine-corroboration gate applies only when the agent implements it
+        # (real BaseAgent); a minimal stub agent falls back to the prior call, same
+        # defensive style as the history-writer above.
+        _ob4 = hasattr(self.agent, "_is_execution_class")
+        # A record_finding block is ALWAYS model-authored text, whatever `source` it
+        # claims. For an EXECUTION-CLASS claim (XSS family) a claimed engine source must
+        # NOT let it skip the model-authored scrutiny + engine-corroboration gate, so
+        # force a model-authored action id for the strength check in that case.
+        strength_source = source
+        if (_ob4 and self.agent._is_execution_class(vuln_class)
+                and source not in getattr(self.agent, "_MODEL_AUTHORED_ACTIONS", ())):
+            strength_source = "self_script"
         try:
-            strength, why = self.agent._confirmation_strength(source, sig)
+            if _ob4:
+                # Corroboration reads REAL engine verdicts from execution_history (never
+                # the finding's own prose) -- see BaseAgent._confirmation_strength.
+                _exec_hist = self.agent.session_mgr.state.get("autonomous_execution_history", [])
+                _finding_target = (str(payload.get("affected_target") or "")
+                                   or getattr(self.agent.scope, "target", "") or self.focus or "")
+                strength, why = self.agent._confirmation_strength(
+                    strength_source, sig,
+                    execution_history=_exec_hist, target=_finding_target)
+            else:
+                strength, why = self.agent._confirmation_strength(strength_source, sig)
         except Exception:
             strength, why = "lead", "confirmation check unavailable"
         sev = str(payload.get("severity") or "medium")

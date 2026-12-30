@@ -3884,3 +3884,53 @@ history and training trajectories). Implementation log entry appended below afte
           separate capability+rigor question, not a regression and not what this PR fixes.
 - status: RESOLVED (OB-1/OB-1b/OB-2). Merging PR #8. OB-4 left OPEN for review. Lab solve NOT achieved
           (honest) -- a real XSS was proven, the intended AngularJS solve was not.
+
+### [2026-12-30 22:35 +05:00] claude-opus — OB-4 FIX: engine corroboration for model-authored execution-class claims (branch fix/ob4-engine-corroboration-for-execution-claims)
+- MODIFIES THE CONFIRMATION PATH (MUST-PRESERVE) -- operator-approved shape, review-gated. It STRENGTHENS
+          the rigor gate (adds a requirement); it never weakens one. Pushed, NOT merged.
+- problem (see OB-4 diagnosis [2026-12-30 21:20]): a model-authored finding reached "proven" from its OWN
+          prose. _confirmation_strength scored only the signal's evidence text; in run_20261230_202145.log
+          the model fabricated a {"executed":true,"marker_seen":true} object in its turn text (no engine
+          emits those keys) while the real browser_exec returned confirmed:false and the lab stayed unsolved.
+- fix (prompt/loop + confirmation-path code; NO gate weakened, NO executor/scope/scrub change):
+  * NEW narrow constants in base_agent: _EXECUTION_VULN_CLASSES = {xss, dom_xss, stored_xss, reflected_xss}
+    (extraction/authz classes deliberately EXCLUDED), _EXECUTION_ENGINE_ACTIONS = {browser_exec} (the
+    execution oracle; OOB engines can be added).
+  * _confirmation_strength(action_id, vuln_signal, *, execution_history=None, target=None): for a
+    MODEL-AUTHORED execution-class claim with execution context supplied, it now consults STORED ENGINE
+    entries (never the signal text): a browser_exec confirmed=true for the SAME endpoint -> allowed to be
+    proven; confirmed=false -> "lead" (contradicted); no verdict -> "lead" (absent). Engine-authored
+    findings (action_id not model-authored) still return proven at the top -> UNCHANGED. Non-execution
+    classes untouched. Matching is on the endpoint PATH locus (payload-agnostic, via endpoint_scope_key),
+    NOT call_fingerprint_key: call_fingerprint_key is payload-SPECIFIC, so the confirming engine's
+    `?param=<payload>` call could never match a finding whose affected_target is the bare page URL --
+    documented deviation from the literal suggestion, truer to "SAME endpoint+param".
+  * Writers stamp execution-engine history entries with a payload-agnostic exec_scope + the engine's OWN
+    confirmed verdict (exec_confirmed) via BaseAgent._execution_history_fields -- in BOTH assistant_loop
+    (:662) and the legacy planner (base_agent history_entry). A fabricated result object in model text
+    never reaches these (only real executed engines do).
+  * assistant_loop._record_finding passes execution_history+target, and forces a model-authored strength
+    source for execution-class claims so a model claiming source="browser_exec" cannot self-certify past
+    the gate. Defensive: skipped (old behaviour) when the agent lacks the OB-4 methods (stub agents).
+- files: agents/base_agent.py (constants + 4 helpers + gate + legacy writer), core/assistant_loop.py
+         (writer + _record_finding), tests/test_assistant_mode.py (+8 tests), CLAUDE.md (Evidence and
+         confirmation rule).
+- tests: the 8 operator-required cases all PASS (tests/test_assistant_mode.py -k ob4): (a) engine XSS
+         still proven; (b) model XSS + engine confirmed:true -> proven; (c) non-exec idor w/ extracted
+         data -> unchanged proven; (d) model XSS no engine verdict -> lead; (e) model XSS + engine
+         confirmed:false -> lead; (f) replay of the exact live-log fabricated XSS -> lead; plus the
+         self-certify bypass guard and the writer-helper parse. FULL confirmation + assistant net: 143
+         passed (tests_assistant_mode, confirmation_rigor, record_finding_strength, dc1, dc4,
+         rigor_positive_signal, d2_oob, audit_remediation_10, functional_audit_fixes,
+         investigator_cognition). ruff: zero new findings on all touched files (delta 0 vs main).
+- verification: LIVE lab re-run is BLOCKED -- every recent PortSwigger instance is expired (HTTP 000) and
+         I cannot launch a fresh one (needs the operator's authenticated PortSwigger session). Did the
+         strongest offline equivalent instead, tee'd to logs/run_20261230_223239_ob4_offline_verification
+         .log: replayed the EXACT fabricated finding from run_20261230_202145.log through the real
+         assistant _record_finding path with the real run's browser_exec confirmed:false ->
+         strength=lead, proven_findings=0, reason "an execution engine ... returned confirmed=false ...";
+         control with a real confirmed:true -> proven_findings=1. So a non-executing payload no longer
+         reaches proven. Operator: please run the live AngularJS lab against a fresh instance before merge
+         to close the live-run step.
+- status: implemented + tested + documented; branch pushed; NOT merged (operator + chat-side review
+         required). Live-lab re-run outstanding (instance-expiry blocker, not a code issue).
