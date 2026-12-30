@@ -68,19 +68,22 @@ each meaningful change (format is defined in that file).
 - Never expose secrets or commit them. Never add dependencies without reason.
 
 ## Model backend
-- LLM backend is a local Ollama model reached over Tailscale.
-- Keep the model name and base URL as config values, not hardcoded, so I can
-  swap models (including an abliterated build) without code changes.
-- Implemented in `ll-finetuning/rag/core/services/llm_service.py` via env vars:
-  `OLLAMA_BASE_URL`, `OLLAMA_MODEL` (default `qwen3.6:35b-a3b`), plus
-  `OLLAMA_NUM_CTX` / `OLLAMA_TIMEOUT` / `OLLAMA_THINK` / `OLLAMA_NUM_PREDICT`.
-  Already config-driven — keep it that way.
-- REQUIRED before any run/lab: set `OLLAMA_BASE_URL` and `OLLAMA_MODEL`. The URL is the
-  Ollama host — from Windows ON the Ollama machine use `http://localhost:11434`; from WSL
-  use the Windows-host gateway, e.g. `http://172.28.128.1:11434`. On Windows set env with
-  `setx NAME "value"` then restart the shell (not `export`). If `OLLAMA_BASE_URL` is UNSET it
-  silently falls back to the CPU `google/flan-t5-large` model (useless — any run is
-  meaningless). Verify the startup line reads `(ollama @ ...)`, NOT `(cpu): google/flan-t5-large`.
+Backend ordering matches CLAUDE.md: **OpenRouter → Ollama → local CPU**. Keep model name
+and base URL as config values, not hardcoded, so models swap without code changes.
+Implemented in `ll-finetuning/rag/core/services/llm_service.py`.
+- **OpenRouter (what current runs use).** Set `OPENROUTER_API_KEY` and `OPENROUTER_MODEL`
+  (e.g. `nvidia/nemotron-3-ultra-550b-a55b`). Takes priority over Ollama when both are set,
+  unless `LLM_BACKEND=ollama`. The key is read from the env only — never hardcoded, logged,
+  or committed (`gui/.env` holds it and is gitignored).
+- **Ollama over Tailscale (the alternative).** Set `OLLAMA_BASE_URL` and `OLLAMA_MODEL`
+  (plus `OLLAMA_NUM_CTX` / `OLLAMA_TIMEOUT` / `OLLAMA_THINK` / `OLLAMA_NUM_PREDICT`). From
+  Windows ON the Ollama machine use `http://localhost:11434`; from WSL use the Windows-host
+  gateway, e.g. `http://172.28.128.1:11434`. On Windows set env with `setx NAME "value"` then
+  restart the shell (not `export`).
+- **CPU fallback.** If NEITHER OpenRouter NOR Ollama is configured it silently falls back to
+  the CPU `google/flan-t5-large` model (useless — any run is meaningless).
+- REQUIRED before any run/lab: configure one of the two real backends and VERIFY the startup
+  line reads `(openrouter @ ...)` (or `(ollama @ ...)`), NOT `(cpu): google/flan-t5-large`.
 
 ## Tool layer
 - Security tools (nmap, nuclei, etc.) are wrapped as hot-swappable tools the
@@ -95,6 +98,11 @@ each meaningful change (format is defined in that file).
 - Inspect before editing. Prefer targeted diffs over broad rewrites.
 - Verify before claiming done: run the check and show output, never assume.
 - Run the narrowest relevant test first; report modified files + results.
+- **Branching & merge (non-negotiable):** every change goes on its OWN branch; never
+  commit or merge directly to `main`. A PR is merged ONLY after operator / chat-side
+  review sign-off — do NOT self-merge, even when tests are green and the fix looks done.
+  Push the branch and wait for review. (PR #8 was self-merged on my own judgment; that was
+  the gap this rule closes.)
 - **Logs + backlog (`logs/`, gitignored):** pipe every lab/target run through
   `tee` into `logs/run_<timestamp>.log` and confirm it is non-empty afterward.
   Keep a running worklog/backlog at `logs/BACKLOG.md`: record work done and open
