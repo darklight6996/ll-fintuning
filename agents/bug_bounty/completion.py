@@ -33,6 +33,11 @@ ACTION_TO_PHASE: Dict[str, str] = {
     "self_script": "vuln_validation",
     "xss_probe": "vuln_validation",
     "vuln_validation": "vuln_validation",
+    # fetch_content is DELIBERATELY NOT mapped: verify_completion() marks a phase
+    # complete whenever any successful action mapped to it ran (satisfies_phase is
+    # not consulted here), so mapping this read-only content reader would let a
+    # page fetch "satisfy" a phase. It is a utility read (satisfies_phase=False)
+    # that must complete no phase; .get() returning None for it is correct.
 }
 
 _PHASE_TO_ACTIONS: Dict[str, List[str]] = {}

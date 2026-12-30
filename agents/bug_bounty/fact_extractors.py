@@ -242,6 +242,10 @@ def extract_facts(action_id: str, stdout: str, stderr: str) -> Dict[str, Any]:
             from agents.common.browser_primitive import extract_browser_facts
             return extract_browser_facts(stdout, stderr)
 
+        if action_id == "fetch_content":
+            from agents.common.fetch_primitive import extract_fetch_content_facts
+            return extract_fetch_content_facts(stdout, stderr)
+
         if action_id == "recon_scan":
             from agents.common.recon_primitive import extract_recon_scan_facts
             return extract_recon_scan_facts(stdout, stderr)

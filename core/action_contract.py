@@ -125,6 +125,10 @@ class AIActionProposal(BaseModel):
 DYNAMIC_PROBE_ACTIONS = frozenset({
     "self_script", "http_probe", "raw_http", "browser_exec",
     "race_probe", "xxe_probe", "ssrf_probe", "endpoint_discovery",
+    # fetch_content is read against MANY different endpoints in one run (read
+    # page A, then page B, ...): its retry budget must be scoped per-endpoint so
+    # reading one page can't exhaust it for the next.
+    "fetch_content",
 })
 
 # Per-(action, endpoint/param) retry cap for dynamic probes. Deliberately higher

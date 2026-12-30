@@ -54,7 +54,7 @@ _KNOWN_ENGINES = (
     "xxe_probe", "ssrf_probe", "browser_exec", "race_probe", "raw_http",
     "http_probe", "browser_probe", "recon_scan", "self_script",
     "sqli_probe", "xss_probe", "idor_probe", "dir_brute", "param_fuzz",
-    "header_analysis", "endpoint_discovery", "nuclei_template",
+    "header_analysis", "endpoint_discovery", "nuclei_template", "fetch_content",
 )
 
 _ASSISTANT_SYSTEM_PROMPT = """\
@@ -70,6 +70,12 @@ HOW TO ACT:
     {"action":"<engine>", ...params}   run a typed engine. Engines: xxe_probe, ssrf_probe (set
         "oob":true for blind SSRF/XXE with no in-band marker), raw_http, race_probe, browser_exec,
         http_probe, browser_probe, recon_scan, self_script (author your own Python probe as "code").
+    {"action":"fetch_content","target":"<url>"[,"select":"input[name=csrf]","attr":"value"]}   READ a
+        page's actual content: returns a bounded body snippet (+ its <title>), or one named field via a
+        selector (e.g. a CSRF token). Reach for THIS whenever you just need to SEE what a page says,
+        pull a token/field, or check something landed (e.g. a posted comment). Do NOT misuse browser_exec
+        (it only reports whether a payload MARKER executed) or raw_http (it reports only byte counts) to
+        read content -- fetch_content is the read tool. It confirms no vulnerability; it only shows content.
     {"action":"knowledge_lookup","topic":"<what you want>"}   pull methodology/payloads from the
         knowledge base (RAG + YAML playbooks) ONLY when you decide you need it.
     {"action":"record_finding","vuln_class":..,"severity":..,"summary":..,"evidence":"<objective proof,
@@ -185,6 +191,8 @@ _TOOL_ALIASES = {
     "crawl": "browser_probe", "endpoints": "endpoint_discovery", "endpoint_discovery": "endpoint_discovery",
     "dir": "dir_brute", "dir_brute": "dir_brute", "fuzz": "param_fuzz", "param_fuzz": "param_fuzz",
     "headers": "header_analysis", "self_script": "self_script",
+    "fetch": "fetch_content", "fetch_content": "fetch_content", "read": "fetch_content",
+    "content": "fetch_content",
 }
 _HUNT_CLASSES = {"idor", "xxe", "race", "xss", "ssrf", "access-control", "info-disclosure",
                  "sqli", "lfi", "open-redirect", "ssti", "smuggling", "auth"}

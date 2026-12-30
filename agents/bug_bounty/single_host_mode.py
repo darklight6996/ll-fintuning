@@ -80,6 +80,12 @@ SINGLE_HOST_ACTION_TO_PHASE: Dict[str, str] = {
     "ssrf_probe": "vuln_validation",
     "xss_probe": "vuln_validation",
     "vuln_validation": "vuln_validation",
+    # fetch_content is DELIBERATELY NOT mapped here. verify_completion() marks a
+    # phase complete whenever ANY successful action mapped to it ran (it does not
+    # consult satisfies_phase), so mapping this read-only content reader to a phase
+    # would let a mere page fetch "satisfy" recon/endpoint_discovery. It is a
+    # utility read (satisfies_phase=False) that must complete no phase;
+    # ACTION_TO_PHASE.get() returns None for it, which is exactly correct.
 }
 
 _SINGLE_HOST_PHASE_TO_ACTIONS: Dict[str, List[str]] = {}
@@ -139,6 +145,11 @@ def build_single_host_bug_bounty_registry(allow_scanners: bool = True) -> Action
     registry.register(HTTP_PROBE, build_http_probe)
     from agents.common.browser_primitive import BROWSER_PROBE, build_browser_probe
     registry.register(BROWSER_PROBE, build_browser_probe)
+    # Read-only content reader (bounded body snippet / a named field such as a CSRF
+    # token). Makes no vuln claim; satisfies_phase=False, so it never completes a
+    # phase or promotes a finding -- it just lets the model SEE page content.
+    from agents.common.fetch_primitive import FETCH_CONTENT, build_fetch_content
+    registry.register(FETCH_CONTENT, build_fetch_content)
     # Breadth-first recon sweep, CLAMPED to the single-host mode set (no
     # ports/subdomains -- those are whole-domain probes outside the one
     # pinned URL instance the operator authorized; same reasoning as the

@@ -3511,3 +3511,66 @@ history and training trajectories). Implementation log entry appended below afte
           operator asks). `git diff -- rag` shows blob dfa48d88 -> ee26c2ef.
 - next:   operator: commit the relative symlink so other machines get the fix
           (`git add rag && git commit`). No MUST-PRESERVE item touched.
+
+### [2026-12-30 18:40 +05:00] claude-opus — new read-only `fetch_content` action (the "let me actually SEE the page" primitive)
+- did:    Added a read-only CONTENT primitive so the model can finally read a page's actual
+          content back. Motivation (two live lab runs, read off the terminal): `raw_http` only
+          reports byte count + timing (never the body); `browser_exec` only answers whether a
+          MARKER executed via its detector (Task 0 working as intended) -- so when the model needed
+          to read a CSRF token or check a posted comment landed, it had no path to SEE content and
+          burned a whole 20-step run on browser_exec/raw_http workarounds against the same endpoint,
+          hitting per-endpoint retry caps instead of testing hypotheses.
+          NEW FILES:
+          - core/tools/fetch_content_runner.py: engine. One GET (urllib, CERT_NONE + hunter UA +
+            captured session auth via session_auth, same posture as http_probe; explicit --cookie
+            wins). Returns a BOUNDED body snippet (--max-chars, default 8000, clamped 200..20000) +
+            <title>, and an OPTIONAL named extraction via a compact stdlib-HTMLParser selector
+            (tag / #id / .class / [attr=value], with --attr to pull an attribute value, e.g.
+            input[name=csrf]@value -> a CSRF token). Emits {"content": {...}} with NO
+            vuln_signal/confirmed key AT ALL -- it makes no vuln claim, it only exposes content.
+            Errors -> a clean JSON error, never a traceback.
+          - agents/common/fetch_primitive.py: FETCH_CONTENT ActionDefinition + FetchContentParams +
+            build_fetch_content + extract_fetch_content_facts (same shape as http/browser/recon
+            primitives). network_effect=read_only, state_change=none, risk_level=low,
+            request_volume=low -> classified **Tier 0 (observational, auto)** by
+            CommandExecutor._classify_risk_tier, same as http_probe/browser_probe (verified).
+            satisfies_phase=False.
+          WIRED per CLAUDE.md "Adding a detection action":
+          - registry.register in BOTH agents/bug_bounty/actions.py (whole-domain) and
+            single_host_mode.py (single-host) -- builder present, so no Gate-7 rejection (verified).
+          - fact_extractors.py::extract_facts dispatch (-> extract_fetch_content_facts).
+          - core/action_contract.py DYNAMIC_PROBE_ACTIONS: added "fetch_content" so its retry budget
+            is scoped PER-ENDPOINT (it reads many different pages in one run; reading A must not
+            exhaust B).
+          - core/assistant_loop.py: added to _KNOWN_ENGINES, the system-prompt tool list (with
+            explicit guidance: use THIS to read content, do NOT misuse browser_exec/raw_http for it),
+            and the friendly-alias map (fetch/read/content). The planner (ai_planner) catalog is
+            auto-rendered from the registry, so it appears there from registration + the DEFN
+            description.
+          DELIBERATE DEVIATION (documented in-code in both phase maps): fetch_content is NOT added
+          to ACTION_TO_PHASE / SINGLE_HOST_ACTION_TO_PHASE. verify_completion() marks a phase
+          complete whenever ANY successful action mapped to it ran -- it does NOT consult
+          satisfies_phase -- so mapping this read to a phase would let a mere page fetch "satisfy"
+          recon/endpoint_discovery. ACTION_TO_PHASE.get() returns None for it, which is exactly
+          correct for a utility read that must complete no phase and promote no finding.
+- why:    give the model a first-class READ tool so it tests hypotheses instead of mis-using the
+          detectors as content readers and starving its own retry budget. Addresses blocker #1 from
+          the 2026-12-30 20-step run review (raw_http body invisibility).
+- files:  NEW core/tools/fetch_content_runner.py, agents/common/fetch_primitive.py,
+          tests/test_fetch_content.py; EDIT agents/bug_bounty/{actions,single_host_mode,completion,
+          fact_extractors}.py, core/action_contract.py, core/assistant_loop.py.
+- tests:  tests/test_fetch_content.py (21 tests) -- mocked local HTTP server for the truncated-body
+          and named-extraction (CSRF token, inner text, href, no-match) cases; pure-unit parser
+          tests; builder/extractor; registration+Tier-0+dynamic-probe; and the SAFETY path: gated
+          through execute_action() (Tier-0 auto-run returns content; out-of-scope target rejected
+          before the engine runs). All 21 PASS. Regression: registry-builder guard, risk-tier gate,
+          http/browser primitives, retry-budget, assistant/completion/single-host/fact-extractor
+          suites all green. Full suite: 849 passed, 8 skipped, 2 FAILED -- both PRE-EXISTING +
+          environmental, NOT from this branch (test_qwen_everywhere::...adapter_is_discoverable wants
+          a qwen-qlora adapter DIR on disk, absent on this machine; test_render_fidelity::...budgets
+          is the NUM_CTX budget-clamp already logged pre-existing on committed main). This branch's
+          diff touches neither test nor their targets (ai_planner/config). ruff CLEAN on the 3
+          new/owned files; the typed engines' TLS posture (CERT_NONE) matches http_probe/raw_http.
+- status: done on branch feat/fetch-content-read-action (based on origin/main w/ the symlink fix).
+          No MUST-PRESERVE item weakened (no vuln_signal, satisfies_phase=False -> no finding/phase
+          can be manufactured from a content read). Next per operator: retry-budget bug review.
