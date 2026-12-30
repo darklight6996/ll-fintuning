@@ -3574,3 +3574,41 @@ history and training trajectories). Implementation log entry appended below afte
 - status: done on branch feat/fetch-content-read-action (based on origin/main w/ the symlink fix).
           No MUST-PRESERVE item weakened (no vuln_signal, satisfies_phase=False -> no finding/phase
           can be manufactured from a content read). Next per operator: retry-budget bug review.
+### [2026-12-30 19:10 +05:00] claude-opus — retry-budget bug: typed per-param probes were GLOBALLY budgeted (DC-A regression) -> per-endpoint
+- did:    Fixed the retry-budget starvation surfaced in the 2026-12-30 20-step run review. Root cause
+          (from that run's execution_history, data/portswigger_trajectories_raw.jsonl last record): 60
+          of 132 execution entries were `xss_probe -> rejected` with reason "Retry budget exhausted:
+          1/1 prior attempt(s) ... (counted by action_id across ALL parameter variations)." xss_probe,
+          sqli_probe, idor_probe all ship with max_retries=1 and were NOT in DYNAMIC_PROBE_ACTIONS, so
+          Gate 0 budgeted them GLOBALLY by action_id -- the FIRST probe on any one param exhausted the
+          engine for the whole run. Live effect: one xss_probe on /post/comment (T10) globally blocked
+          every later xss_probe on the /search param (T13) -- the strongest unclosed lead of the run --
+          and the model then re-proposed xss_probe ~60x, each instantly rejected (no network, pure
+          thrash). These are per-(endpoint,param) confirmation probes: EXACTLY the DC-A case the
+          per-endpoint scoping was built for; they were simply omitted from the set.
+          FIX (one line of real change): added "xss_probe","sqli_probe","idor_probe" to
+          DYNAMIC_PROBE_ACTIONS in core/action_contract.py. Everything else follows automatically
+          because both front-ends and the gate drive off the SAME is_dynamic_probe() check:
+          command_executor Gate 0 now counts per (action_id, endpoint_scope) with cap
+          max(PER_ENDPOINT_RETRY_CAP=6, max_retries) instead of the global max_retries=1; and
+          assistant_loop.py:637 + base_agent.py:2283 now COMPUTE and STORE endpoint_scope for these
+          three (previously None). Net: confirming XSS/SQLi/IDOR on one param no longer removes the
+          engine for the next param/endpoint; the same-exact-endpoint repeat is still capped at 6 and
+          bounded by the stall detector.
+- why:    unblock the agent's legitimate per-param testing (the live run never got to confirm the
+          /search reflected-XSS lead because a single earlier xss_probe had globally exhausted the
+          engine). Strictly safety-preserving: per-endpoint scoping only ever ALLOWS a genuinely new
+          endpoint/param and still caps repeats; tiers unchanged (these stay Tier 0 active-but-benign
+          reads), egress/blast-radius + stealth gating unchanged.
+- files:  core/action_contract.py (DYNAMIC_PROBE_ACTIONS += 3 typed probes),
+          tests/test_dc1_capability.py (+3 DC-A regression tests).
+- tests:  +3 tests (test_typed_param_probes_are_dynamic;
+          test_xss_probe_exhausted_on_param_a_still_available_on_param_b;
+          test_single_param_probe_no_longer_exhausts_globally_after_one_attempt). DC-1 + Gate-0 suites:
+          19 passed. Full suite: 831 passed, 8 skipped, 2 FAILED -- the SAME pre-existing/environmental
+          pair (test_qwen_everywhere adapter-dir-on-disk; test_render_fidelity NUM_CTX budget clamp),
+          neither touched by this branch, zero new failures. ruff: only pre-existing I001 import-block
+          findings at the top of the 2 files (not my added lines).
+- status: done on branch fix/per-endpoint-retry-budget-typed-probes (off origin/main). Independent of
+          the fetch_content PR; both edit the DYNAMIC_PROBE_ACTIONS frozenset so expect a trivial
+          1-region merge overlap (resolve by keeping BOTH additions). No MUST-PRESERVE item weakened.

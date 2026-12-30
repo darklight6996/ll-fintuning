@@ -134,6 +134,56 @@ def test_dca_scope_key_distinguishes_endpoints_not_script_noise():
     assert a1 != b           # different endpoint -> fresh budget
 
 
+# ---------------------------------------------------------------------------
+# DC-A regression (2026-12-30): the typed per-PARAMETER confirmation probes
+# (xss_probe / sqli_probe / idor_probe) are dynamic -- per-endpoint budget, NOT
+# a global action_id cap. Before the fix they had max_retries=1 and were NOT in
+# DYNAMIC_PROBE_ACTIONS, so the first xss_probe on ANY param exhausted the engine
+# for the whole run (one probe on /post/comment globally blocked every later
+# probe on the /search param, the strongest lead; the model then re-proposed it
+# 60x, each instantly rejected).
+# ---------------------------------------------------------------------------
+
+def test_typed_param_probes_are_dynamic():
+    for aid in ("xss_probe", "sqli_probe", "idor_probe"):
+        assert is_dynamic_probe(aid), f"{aid} must be per-endpoint scoped, not global"
+
+
+def test_xss_probe_exhausted_on_param_a_still_available_on_param_b():
+    """The core fix: xss_probe exhausted on one endpoint+param (cap reached) is
+    STILL available on a DIFFERENT endpoint/param -- confirming one param no
+    longer removes the engine for the next (the live-run starvation)."""
+    ex = CommandExecutor(read_only=False)
+    url_a = "https://10.0.0.5/post/comment"
+    url_b = "https://10.0.0.5/search"
+    # max_retries=1 (as shipped); per-endpoint cap floors at PER_ENDPOINT_RETRY_CAP.
+    history = [_hist_entry("xss_probe", url_a) for _ in range(PER_ENDPOINT_RETRY_CAP)]
+    reg = _dyn_registry("xss_probe", max_retries=1)
+    # Endpoint A is exhausted...
+    res_a = ex.execute_action(proposal=_dyn_proposal("xss_probe", url_a), registry=reg,
+                              scope=_scope(), execution_history=history, mode="automated")
+    assert res_a["status"] == "rejected"
+    assert res_a["rejection_category"] == "retry_budget_exhausted"
+    # ...but the SAME engine still runs against endpoint B (fresh per-endpoint budget).
+    res_b = ex.execute_action(proposal=_dyn_proposal("xss_probe", url_b), registry=reg,
+                              scope=_scope(), execution_history=history, mode="automated")
+    assert res_b.get("rejection_category") != "retry_budget_exhausted"
+    assert res_b["status"] == "success", res_b.get("rejection_reason")
+
+
+def test_single_param_probe_no_longer_exhausts_globally_after_one_attempt():
+    """Regression for the exact bug: ONE prior xss_probe attempt (max_retries=1)
+    must NOT globally block a probe on a different param -- which the old global
+    action_id cap did."""
+    ex = CommandExecutor(read_only=False)
+    history = [_hist_entry("xss_probe", "https://10.0.0.5/post/comment")]  # one prior
+    res = ex.execute_action(
+        proposal=_dyn_proposal("xss_probe", "https://10.0.0.5/search"),
+        registry=_dyn_registry("xss_probe", max_retries=1), scope=_scope(),
+        execution_history=history, mode="automated")
+    assert res["status"] == "success", res.get("rejection_reason")
+
+
 # ===========================================================================
 # DC-B -- endpoint-aware saturation guards (base_agent._handle_form_hypothesis)
 # ===========================================================================
