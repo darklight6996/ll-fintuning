@@ -3884,3 +3884,50 @@ history and training trajectories). Implementation log entry appended below afte
           separate capability+rigor question, not a regression and not what this PR fixes.
 - status: RESOLVED (OB-1/OB-1b/OB-2). Merging PR #8. OB-4 left OPEN for review. Lab solve NOT achieved
           (honest) -- a real XSS was proven, the intended AngularJS solve was not.
+
+### [2026-12-30 21:20 +05:00] claude-opus — OB-4 diagnosis (DIAGNOSE ONLY) + OB-5 regression found (branch investigate/ob4-proven-marker)
+- scope: branch investigate/ob4-proven-marker, off main (e54372cb). DIAGNOSE ONLY -- the confirmation path
+          is MUST-PRESERVE; no code changed on this branch. BACKLOG.md (local) carries the full detail;
+          this is the committed summary.
+
+- OB-4 -- is the "proven" of run_20261230_202145.log (a) a real XSS PortSwigger won't credit, or (b) a
+          rigor false positive? VERDICT: (b), and sharper than first thought.
+  * WHICH ENGINE SET marker_seen: NONE. No .py in the repo emits "marker_seen" or "network_requests"
+    (whole-repo grep empty). The one {"executed":true, ..., "marker_seen":true} object lives INSIDE the
+    model's own turn text (immediately after its prose "Let me verify this executes in the browser."),
+    not after any engine-result tag -> the MODEL FABRICATED a browser-result object. The 5
+    marker_seen:false objects are not real browser_probe output either (browser_probe == the crawler
+    core/tools/browser_probe.py, which emits discovered_endpoints, not executed/marker_seen).
+  * THE REAL ENGINES DISAGREED: browser_exec returned {"vuln_signal":{"confirmed":false, ... "payload did
+    not execute"}}; lab header reads "[labHeader] Lab status: unsolved".
+  * EXACT PROVEN-CONDITION: assistant_loop._record_finding builds sig={confirmed:True, evidence:<the
+    MODEL's evidence STRING>}, source="self_script", then BaseAgent._confirmation_strength returns
+    "proven" BY DEFAULT (base_agent.py:475) for a model-authored source unless the evidence string hits a
+    WEAK word or is a bare diff. It scores the model's PROSE; it never cross-checks the engine
+    observations (browser_exec confirmed:false) for the same endpoint. Verified: feeding the exact log
+    evidence through _confirmation_strength("self_script", sig) returns ('proven', 'concrete evidence
+    captured'). So a reflected-but-not-EXECUTED XSS (or any confident model-authored claim) reaches
+    proven without an engine execution verdict, and even when browser_exec disconfirmed it -- a
+    confirmation-rigor false positive that taints every future model-authored XSS "proven".
+  * blocked / needs-human. This is the confirmation path (MUST-PRESERVE), so NOT fixed. needs-decision
+    fix (NOT implemented): for execution-class claims (XSS), require a corroborating engine execution
+    verdict before proven, and/or demote to lead when an engine verdict for the same endpoint says
+    confirmed=false. Both narrow the gate -> human sign-off required.
+
+- OB-5 -- REGRESSION FOUND in merged PR #8 (my own OB-2 change). The OB-2 dedupe budget is DISABLED in
+          ASSISTANT mode. Gate-0 (command_executor) compares on call_fingerprint_key and I updated the
+          LEGACY writer (base_agent.py:2282) to match, but MISSED the ASSISTANT writer
+          core/assistant_loop.py:658 (+import :633), which still writes endpoint_scope via the OLD
+          endpoint_scope_key. command_executor writes no history entry of its own, so in assistant mode the
+          only writer uses the wrong key -> the formats never match -> Gate-0 always counts 0 priors ->
+          NEVER rejects. PROOF: for one call, assistant_loop writes 'fetch_content|/.../post|postid' while
+          Gate-0 computes 'fetch_content|cde93210802a5eed' (not equal); run_20261230_202145.log executed
+          fetch_content -> success 80x with ZERO budget rejections (vs ~110 pre-OB-2 when both writers used
+          the OLD key). This OVERTURNS the "OB-2 verified regression-free" sign-off: the ~110->0 rejection
+          drop I reported as "dedupe working" was the budget going OFF in assistant mode, not distinct
+          payloads being admitted. Unit tests pass only because _hist_entry writes call_fingerprint_key
+          directly, bypassing the real assistant_loop path. needs-decision fix (NOT implemented, own
+          branch): point assistant_loop :633/:658 at call_fingerprint_key + add a test that drives the
+          real assistant_loop history-writer. Does NOT touch the confirmation path.
+- status: both logged; branch pushed for review, NOT merged (no self-merge). Recommend OB-5 (a real
+          regression) be prioritized before the next end-to-end attempt.
