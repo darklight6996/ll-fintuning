@@ -215,6 +215,103 @@ class BaseAgent:
 
     _MODEL_AUTHORED_ACTIONS = {"self_script", "nuclei_template"}
 
+    # OB-4 (2026-12-30): EXECUTION-CLASS vuln families -- those whose proof is "the
+    # injected payload actually EXECUTED/fired", not "data came back". Kept NARROW on
+    # purpose: XSS family only. Extraction classes (idor, info-disclosure, sqli with
+    # extraction) and authorization classes are NOT execution-class -- their concrete
+    # evidence (leaked data / row / token) already IS the proof, so they are left
+    # untouched by the corroboration gate below.
+    _EXECUTION_VULN_CLASSES = frozenset({"xss", "dom_xss", "stored_xss", "reflected_xss"})
+    # The engines whose OWN confirmed verdict counts as proof that a payload executed.
+    # browser_exec is the execution oracle (a real dialog fired / the canary marker
+    # surfaced in the page). (OOB execution engines can be added here when wired.)
+    _EXECUTION_ENGINE_ACTIONS = frozenset({"browser_exec"})
+
+    @classmethod
+    def _is_execution_class(cls, vuln_class) -> bool:
+        lc = str(vuln_class or "").strip().lower().replace("-", "_").replace(" ", "_")
+        return "xss" in lc or lc in cls._EXECUTION_VULN_CLASSES
+
+    @staticmethod
+    def _engine_confirmed_from_results(results) -> Optional[bool]:
+        """Read an ENGINE's OWN confirmed verdict out of its stdout (the
+        {"vuln_signal": {"confirmed": ...}} or bare {"confirmed": ...} line it
+        emits). Returns True/False, or None if the engine emitted no verdict.
+        Pure; never raises. This reads a REAL executed engine's output -- a
+        fabricated result object in model turn-text never reaches here."""
+        import json as _json
+        for res in results or []:
+            for line in (str(res.get("stdout", "") or "")).splitlines():
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    obj = _json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                sig = obj.get("vuln_signal") if isinstance(obj.get("vuln_signal"), dict) else (
+                    obj if "confirmed" in obj else None)
+                if isinstance(sig, dict) and "confirmed" in sig:
+                    return bool(sig.get("confirmed"))
+        return None
+
+    @classmethod
+    def _execution_history_fields(cls, action_id, target, parameters, results) -> Dict[str, Any]:
+        """OB-4: for an EXECUTION engine (browser_exec/OOB), stamp its history entry
+        with a payload-AGNOSTIC endpoint scope (so a later finding on the SAME endpoint
+        can find it even though its proof payload differs) and the engine's OWN
+        confirmed verdict. Empty dict for every other action, so entries stay lean.
+        Used by BOTH the assistant-loop and legacy-planner history writers."""
+        if action_id not in cls._EXECUTION_ENGINE_ACTIONS:
+            return {}
+        from core.action_contract import endpoint_scope_key
+        return {
+            "exec_scope": endpoint_scope_key(action_id, target, parameters),
+            "exec_confirmed": cls._engine_confirmed_from_results(results),
+        }
+
+    @staticmethod
+    def _exec_locus_paths(target) -> frozenset:
+        """The payload-agnostic ENDPOINT paths of a URL/target, via the same
+        endpoint_scope_key path extraction the DC-B signature uses. Lets a finding
+        whose affected_target is the bare page URL match an engine call on the same
+        page with a `?param=payload` query string."""
+        from core.action_contract import endpoint_scope_key
+        parts = endpoint_scope_key("", target, {}).split("|")
+        return frozenset(p for p in (parts[1] if len(parts) > 1 else "").split(",") if p)
+
+    def _execution_engine_verdict(self, target, execution_history) -> str:
+        """OB-4 corroboration oracle. Returns, from STORED ENGINE entries only:
+          * "confirmed" -- an execution engine (browser_exec/OOB) returned
+            confirmed=true for this endpoint (the payload really executed);
+          * "refuted"   -- an execution engine ran this endpoint and returned
+            confirmed=false (it did NOT execute), and none confirmed it;
+          * "absent"    -- no execution-engine verdict is on record for it.
+        Matches on the endpoint PATH locus (payload-agnostic), so the confirming
+        engine's `?param=payload` call matches a finding on the same page."""
+        want = self._exec_locus_paths(target)
+        seen_false = False
+        for h in execution_history or []:
+            if h.get("action_id") not in self._EXECUTION_ENGINE_ACTIONS:
+                continue
+            scope = h.get("exec_scope")
+            if not scope:
+                continue
+            parts = str(scope).split("|")
+            entry_paths = frozenset(p for p in (parts[1] if len(parts) > 1 else "").split(",") if p)
+            # Require an endpoint-path overlap when both sides localise; if the
+            # finding has no extractable path, fall back to any execution verdict.
+            if want and entry_paths and not (want & entry_paths):
+                continue
+            v = h.get("exec_confirmed")
+            if v is True:
+                return "confirmed"
+            if v is False:
+                seen_false = True
+        return "refuted" if seen_false else "absent"
+
     # Shared rigor vocabulary (factored out 2026-11-26 so _confirmation_strength
     # and _validate_supports_claim can't drift apart): phrases that mean "I am
     # guessing from a diff/heuristic", and the XML-parser-error signatures that
@@ -319,7 +416,8 @@ class BaseAgent:
                 )
         return True, "concrete evidence cited"
 
-    def _confirmation_strength(self, action_id, vuln_signal):
+    def _confirmation_strength(self, action_id, vuln_signal, *,
+                               execution_history=None, target=None):
         """
         General confirmation-rigor gate (2026-11-20). A CONFIRMED vuln_signal is
         'proven' only when the evidence is trustworthy; otherwise it is a 'lead'
@@ -343,6 +441,44 @@ class BaseAgent:
         sig = vuln_signal or {}
         if str(sig.get("strength") or "").lower() == "lead":
             return "lead", "probe self-reported a lead"
+
+        # OB-4 FIX (2026-12-30, MODIFIES THE CONFIRMATION PATH -- operator-approved,
+        # review-gated): a MODEL-AUTHORED EXECUTION-CLASS claim (XSS family -- proof is
+        # "the payload actually fired") may NOT reach "proven" on the model's OWN
+        # evidence prose. A live run (run_20261230_202145.log) showed the model
+        # FABRICATE a {"executed":true,"marker_seen":true} object in its turn text --
+        # no engine emits those keys -- while the real browser_exec returned
+        # confirmed:false and the lab stayed unsolved; the old gate scored only the
+        # prose and returned proven. Fix: require corroboration from a REAL engine
+        # execution verdict for the SAME endpoint, read from execution_history (NOT
+        # from this signal's text, which a fabricated object lives in). Contradicted
+        # (engine confirmed=false) or absent (no engine verdict) -> lead, never proven.
+        # Only applied when the caller supplies execution context (assistant-mode
+        # record_finding); engine-authored findings skip this entirely (returned at
+        # the top), so a genuine engine-confirmed XSS is unchanged. Non-execution
+        # classes (idor/sqli-with-extraction/...) are untouched: their concrete
+        # evidence already IS the proof.
+        if (execution_history is not None and target
+                and self._is_execution_class(sig.get("vuln_class"))):
+            verdict = self._execution_engine_verdict(target, execution_history)
+            if verdict == "refuted":
+                return "lead", (
+                    "an execution engine (browser_exec/OOB) ran this endpoint and returned "
+                    "confirmed=false -- the payload did NOT execute. A model-authored "
+                    "execution-class claim cannot override a disconfirming engine verdict; "
+                    "this is a lead, not proven."
+                )
+            if verdict == "absent":
+                return "lead", (
+                    "no engine execution verdict (browser_exec/OOB confirmed=true) is on "
+                    "record for this endpoint -- a model-authored XSS claim must be "
+                    "corroborated by an engine that actually executed the payload, not by "
+                    "the finding's own prose. Run browser_exec to confirm, or keep as a lead."
+                )
+            # verdict == "confirmed": a real engine confirmed execution at this
+            # endpoint -> fall through to the normal scrutiny below (WEAK/bare-diff
+            # checks still apply; the corroboration only ADDS a requirement).
+
         evidence = str(sig.get("evidence") or "").strip()
         basis = (str(sig.get("summary") or "") + " " + evidence).lower()
         if not evidence or len(evidence) < 8:
@@ -2301,6 +2437,12 @@ class BaseAgent:
                     "results": self._history_results_for_store(exec_result.get("results", [])),
                     "timestamp": datetime_iso(),
                 }
+                # OB-4: stamp execution-engine entries with a payload-agnostic scope +
+                # the engine's own confirmed verdict, so _confirmation_strength can
+                # corroborate a later model-authored execution-class finding.
+                history_entry.update(self._execution_history_fields(
+                    proposal.action_id, proposal.target, proposal.parameters,
+                    exec_result.get("results", [])))
                 self.session_mgr.append_autonomous_history(history_entry)
 
                 # 5. On successful execution: Record Observation in EvidenceStore

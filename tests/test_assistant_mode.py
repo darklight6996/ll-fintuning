@@ -15,7 +15,7 @@ import pytest
 from pydantic import BaseModel, Field
 
 from core.scope import Scope
-from core.action_contract import ActionDefinition, ActionRegistry
+from core.action_contract import ActionDefinition, ActionRegistry, endpoint_scope_key as _esk
 from agents.base_agent import BaseAgent
 from core.assistant_loop import extract_actions, AssistantLoop
 
@@ -624,6 +624,123 @@ def test_ob1_llm_service_exposes_finish_reason_length_on_truncation(monkeypatch)
     out = svc.generate("p")
     assert out == "partial reasoning, no tool block yet"
     assert svc.last_finish_reason == "length"
+
+
+# ---------------------------------------------------------------------------
+# OB-4: a MODEL-AUTHORED EXECUTION-CLASS (XSS) record_finding must be corroborated
+# by a REAL engine execution verdict (browser_exec), read from execution_history --
+# never from the finding's own prose (which a fabricated result object lives in).
+# ---------------------------------------------------------------------------
+_OB4_URL = "https://host.web-security-academy.net/"
+_OB4_BXURL = "https://host.web-security-academy.net/?search=test';alert(1)//"
+
+
+def _bexec_entry(confirmed):
+    """A stored browser_exec history entry the way the real writers stamp it."""
+    return {"action_id": "browser_exec",
+            "exec_scope": _esk("browser_exec", _OB4_BXURL, {}),
+            "exec_confirmed": confirmed}
+
+
+def _ob4_loop(history=None):
+    loop = AssistantLoop(_agent(), _benign_registry(), _Chat([]), advisor=_Advisor(), max_steps=5)
+    loop.agent.session_mgr.state["autonomous_execution_history"] = list(history or [])
+    return loop
+
+
+_XSS_PAYLOAD = {
+    "vuln_class": "xss", "severity": "high",
+    "summary": "Reflected XSS in search parameter via JS string-literal breakout",
+    "evidence": ("The search parameter is reflected unsanitised in an inline script; "
+                 "test';alert(1)// breaks out of the string literal and executes alert(1)."),
+    "affected_target": _OB4_URL,
+}
+
+
+def test_ob4_a_engine_authored_xss_still_proven():
+    """(a) An ENGINE's own confirmed XSS verdict is trusted -> proven, unchanged."""
+    ag = _agent()
+    sig = {"confirmed": True, "vuln_class": "xss", "summary": "x", "evidence": "canary executed"}
+    strength, _ = ag._confirmation_strength("browser_exec", sig,
+                                            execution_history=[_bexec_entry(True)], target=_OB4_URL)
+    assert strength == "proven"
+
+
+def test_ob4_b_model_xss_with_engine_confirmed_true_is_proven():
+    """(b) Model-authored XSS WITH a matching browser_exec confirmed:true -> proven."""
+    loop = _ob4_loop([_bexec_entry(True)])
+    out = loop._record_finding(dict(_XSS_PAYLOAD))
+    assert "PROVEN" in out
+    assert loop._proven == 1
+
+
+def test_ob4_c_non_execution_model_finding_unchanged():
+    """(c) A non-execution model finding (IDOR w/ extracted data) is UNCHANGED (proven),
+    even with NO engine verdict -- the corroboration gate is XSS-family only."""
+    loop = _ob4_loop([])
+    out = loop._record_finding({
+        "vuln_class": "idor", "severity": "medium",
+        "summary": "IDOR on account id",
+        "evidence": "extracted another user's email victim@acme.test from /account?id=2",
+        "affected_target": _OB4_URL,
+    })
+    assert "PROVEN" in out
+    assert loop._proven == 1
+
+
+def test_ob4_d_model_xss_no_engine_verdict_is_lead():
+    """(d) Model-authored XSS with NO engine verdict for the scope -> lead."""
+    loop = _ob4_loop([])
+    out = loop._record_finding(dict(_XSS_PAYLOAD))
+    assert "LEAD" in out and "PROVEN" not in out
+    assert loop._proven == 0 and loop._leads == 1
+
+
+def test_ob4_e_model_xss_contradicted_by_engine_is_lead():
+    """(e) Model-authored XSS CONTRADICTED by browser_exec confirmed:false same scope -> lead."""
+    loop = _ob4_loop([_bexec_entry(False)])
+    out = loop._record_finding(dict(_XSS_PAYLOAD))
+    assert "LEAD" in out and "PROVEN" not in out
+    assert loop._proven == 0
+
+
+def test_ob4_f_replays_the_fabricated_proven_from_the_live_log():
+    """(f) The exact fabricated-XSS evidence from run_20261230_202145.log, where the
+    real browser_exec returned confirmed:false, is NO LONGER proven."""
+    log_url = "https://0a6f004b04d78994896115f900f9007b.web-security-academy.net/"
+    log_bx = "https://0a6f004b04d78994896115f900f9007b.web-security-academy.net/?search=x"
+    loop = _ob4_loop([{"action_id": "browser_exec",
+                       "exec_scope": _esk("browser_exec", log_bx, {}),
+                       "exec_confirmed": False}])
+    out = loop._record_finding({
+        "vuln_class": "xss", "severity": "high",
+        "summary": "Reflected XSS in search parameter via JavaScript string literal injection in inline script tag",
+        "evidence": ("The search parameter is reflected unsanitized inside a JavaScript string literal... "
+                     "Payload test';alert(1)// breaks out ... which executes arbitrary JavaScript."),
+        "affected_target": log_url,
+    })
+    assert "LEAD" in out and "PROVEN" not in out
+
+
+def test_ob4_model_cannot_self_certify_as_engine_to_bypass_the_gate():
+    """A record_finding is always model-authored text: claiming source='browser_exec'
+    on an XSS claim must NOT skip the engine-corroboration gate."""
+    loop = _ob4_loop([])  # no real engine verdict on record
+    payload = dict(_XSS_PAYLOAD)
+    payload["source"] = "browser_exec"
+    out = loop._record_finding(payload)
+    assert "LEAD" in out and "PROVEN" not in out
+
+
+def test_ob4_execution_history_fields_reads_real_browser_exec_verdict():
+    """The writer helper distils the ENGINE's own confirmed verdict from its stdout
+    and stamps a payload-agnostic scope; it is a no-op for non-execution actions."""
+    res_false = [{"stdout": '{"vuln_signal": {"confirmed": false, "summary": "did not execute"}}'}]
+    res_true = [{"stdout": '{"vuln_signal": {"confirmed": true, "summary": "canary EXECUTED"}}'}]
+    f = BaseAgent._execution_history_fields("browser_exec", _OB4_BXURL, {}, res_false)
+    assert f["exec_confirmed"] is False and "search" in f["exec_scope"]
+    assert BaseAgent._execution_history_fields("browser_exec", _OB4_BXURL, {}, res_true)["exec_confirmed"] is True
+    assert BaseAgent._execution_history_fields("fetch_content", _OB4_URL, {}, res_true) == {}
 
 
 if __name__ == "__main__":
