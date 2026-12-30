@@ -3491,3 +3491,23 @@ history and training trajectories). Implementation log entry appended below afte
 - next:   not committed/pushed (awaiting operator per standing workflow). Optional follow-ups (NOT done):
           surface the SITE MAP/queue in the cockpit; have the prompt actively cite the queue order; let the
           model mark a queue item consumed. All passive-guidance extensions, no gate impact.
+
+### [2026-12-30 17:35 +05:00] claude-opus — fix committed `rag` symlink: absolute WSL target -> relative (import crash on any non-author checkout)
+- did:    Diagnosed and fixed `ModuleNotFoundError: No module named 'rag'` on a fresh Ubuntu checkout
+          (`python run_portswigger_lab.py <url> --blind` dies at core/scope.py -> `from rag.core.scope import Scope`).
+          Root cause is NOT a local checkout glitch and NOT core.symlinks: the root `rag` symlink IS tracked
+          correctly (git mode `120000`), but its COMMITTED target is a hardcoded absolute path
+          `/mnt/d/AI Dev/ll-fintuning/ll-finetuning/rag`. That only resolves on the original author's WSL box
+          where the repo sits on the Windows D: drive; on this native-Linux checkout (/home/usama-workstation/...)
+          it is a broken link, so `import rag` fails. `ll-finetuning/rag` (the real tree) is fully present here.
+          Fix: `ln -sfn ll-finetuning/rag rag` — repointed the symlink to a RELATIVE target (`ll-finetuning/rag`),
+          which resolves on any checkout regardless of clone location. Verified: `file rag` ok; `python3 -c
+          "from core.scope import Scope"` -> OK (rag.core.scope); `import run_portswigger_lab` exits 0.
+- why:    an absolute, machine-specific symlink target in git breaks the core/rag namespace merge for every
+          clone except the author's; relative keeps CLAUDE.md's "root `rag` is a symlink to ll-finetuning/rag"
+          invariant working portably.
+- files:  rag (symlink target: absolute -> relative). No code/gate changes.
+- status: done locally + import-verified. STAGED but NOT committed (standing workflow: commit only when the
+          operator asks). `git diff -- rag` shows blob dfa48d88 -> ee26c2ef.
+- next:   operator: commit the relative symlink so other machines get the fix
+          (`git add rag && git commit`). No MUST-PRESERVE item touched.
