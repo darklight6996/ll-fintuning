@@ -3612,3 +3612,42 @@ history and training trajectories). Implementation log entry appended below afte
 - status: done on branch fix/per-endpoint-retry-budget-typed-probes (off origin/main). Independent of
           the fetch_content PR; both edit the DYNAMIC_PROBE_ACTIONS frozenset so expect a trivial
           1-region merge overlap (resolve by keeping BOTH additions). No MUST-PRESERVE item weakened.
+
+### [2026-12-30 19:20 +05:00] claude-opus — verified #5+#6 live on a fresh lab; diagnosed a NEW over-deliberation idle_paused (OB-1)
+- did:    Merged PR #5 (fetch_content) and PR #6 (per-endpoint retry budget) to main (be0bcc9c), then
+          re-ran the lab harness to verify. All run output is now logged to logs/run_<ts>.log per the
+          operator's new standing rule (also saved as memory `lab-run-tee-logging`); a local backlog
+          lives at logs/BACKLOG.md (logs/ is gitignored).
+          VERIFICATION (both fixes confirmed working live):
+          - logs/run_20261230_190520.log: the original instance 0abe004f... had EXPIRED. fetch_content
+            cleanly READ BACK the 504/<title>/body ("Server Error: Gateway Timeout"), the model
+            correctly diagnosed "lab is down" and ask_operator'd -- exactly the read-the-content
+            behavior fetch_content was built for. 3 steps.
+          - logs/run_20261230_190658.log: fresh lab 0acd00ab... = "Reflected XSS with AngularJS sandbox
+            escape without strings". recon pre-pass now surfaces 23 endpoints / 9 forms / 7 params /
+            8 planner candidates. fetch_content used 7x (ALL success, ZERO rejections) to read the
+            reflected search-param content and reason about the AngularJS $parse/{{value}} sink. The
+            retry-budget fix: ZERO budget-exhaustion rejections across the whole run (vs 60 last run);
+            fetch_content (max_retries=2) ran 7x across different endpoints with none rejected, directly
+            exercising the per-endpoint scoping. 8 steps, idle_paused, 0 findings -- did NOT reach a
+            proven finding, but made real progress with no thrash. NB: xss_probe/sqli_probe/idor_probe
+            themselves were not fired in this run, so their per-endpoint fix is proven here only via the
+            shared mechanism (fetch_content) + the unit tests, not those engines firing live.
+          DIAGNOSED a NEW, distinct failure mode (OB-1, logged in detail in logs/BACKLOG.md):
+          over-deliberation idle_paused. core/assistant_loop.py::_autonomous_turn counts a turn with no
+          runnable action (extract_actions(raw)==[]) as idle; at idle>=IDLE_PAUSE_TURNS(=2) with no
+          operator it returns ("idle_paused",...). Root cause confirmed from the transcript: turns 8 AND
+          9 both end at the IDENTICAL mid-sentence point ("...Not the user input. Unless... the") -- the
+          model burned its whole max_new_tokens=3072 on prose reasoning and was TRUNCATED before emitting
+          any ```tool block; the loop re-prompts identically with no nudge, so it repeated verbatim ->
+          idle hit 2 -> paused. Two compounding faults: (1) truncation eats the tool block when the
+          model leads with long prose; (2) no self-correction feedback on an empty turn.
+- why:    close the loop on the operator's "verify the fixes" request with direct evidence, and capture
+          the next bug precisely before touching code.
+- files:  no code change. NEW logs/BACKLOG.md (local worklog/backlog). AGENTS.md (logs/ backlog
+          convention added under Working style). This work.md entry.
+- status: #5 + #6 VERIFIED live. OB-1 DIAGNOSED / needs-decision -- proposed fix (prompt+loop level,
+          no gate impact) written up in logs/BACKLOG.md OB-1; NOT yet implemented (operator said "look
+          into", awaiting go-ahead). No MUST-PRESERVE item touched.
+- next:   operator: approve the OB-1 fix (empty-turn nudge + lead-with-action prompt + optional
+          truncation-aware re-prompt / higher max_new_tokens) to land as the next branch.

@@ -95,6 +95,11 @@ each meaningful change (format is defined in that file).
 - Inspect before editing. Prefer targeted diffs over broad rewrites.
 - Verify before claiming done: run the check and show output, never assume.
 - Run the narrowest relevant test first; report modified files + results.
+- **Logs + backlog (`logs/`, gitignored):** pipe every lab/target run through
+  `tee` into `logs/run_<timestamp>.log` and confirm it is non-empty afterward.
+  Keep a running worklog/backlog at `logs/BACKLOG.md`: record work done and open
+  items (newest first) and update it as work proceeds. `logs/` is local-only (not
+  committed); the committed cross-model ledger is still `work.md`.
 
 ## Token discipline
 - Delegate broad or multi-file searches to subagents; keep the conclusion,
