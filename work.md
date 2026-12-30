@@ -3713,3 +3713,140 @@ history and training trajectories). Implementation log entry appended below afte
           Follow-ups logged in logs/BACKLOG.md: OB-1b (ALSO raise the autonomous-turn max_new_tokens -- the
           other "pick one" option -- and/or make the nudge dominate the decode) and OB-2 (per-endpoint cap
           too low for single-param labs). NOT starting either without operator go-ahead.
+
+### [2026-12-30 20:10 +05:00] claude-opus — OB-2 DESIGN WRITE-UP (needs-decision, NO code): per-endpoint retry budget can't tell dumb-retry from legitimate payload iteration
+- context: OB-1 live run had 40 fetch_content rejections, ALL against the one `search` param of a
+          reflected-XSS lab. This entry is analysis only -- per operator instruction, NO fix is written
+          until this is reviewed.
+- MECHANISM (exact code):
+          * Gate 0 counter, ll-finetuning/rag/core/command_executor.py:455-459: for a dynamic probe it
+            counts prior execution_history entries where action_id AND endpoint_scope match, and rejects
+            at >= max(PER_ENDPOINT_RETRY_CAP=6, defn.max_retries).
+          * endpoint_scope_key, core/action_contract.py:163-195, returns
+            "<action_id> | <sorted paths> | <sorted param-NAMES>". The param VALUES (the payload) go into
+            the blob ONLY to be regex-scraped for paths (/[a-z0-9]...) and param-names (word=). The VALUE
+            ITSELF IS NOT IN THE KEY. So every `?search=<payloadA>`, `?search=<payloadB>`, ... collapses
+            to the SAME key `fetch_content||search` (payloads with no `=` and no new /path add nothing),
+            and the 7th distinct payload on that param is rejected -- hence 6/6, 7/6, 8/6 ... x40.
+          * The counter is also OUTCOME-BLIND: it counts attempts, not "attempts that failed the SAME way".
+- THE DISTINCTION THAT MUST EXIST (operator's framing): the budget must separate
+          (a) DUMB RETRY  -- the model re-issuing a call that already ran and failed the same way (the
+              DC-A runaway: one xss_probe re-proposed 60x, each identical, each instantly rejected); from
+          (b) LEGITIMATE ITERATION -- a NEW payload/value as the Nth real fuzzing step against the same
+              endpoint+param (trying AngularJS sandbox-escape variant N to find the one that fires).
+          Current keying sees BOTH as "same endpoint/param, attempt N" and caps them identically at 6.
+- OPTIONS (for decision; each with its failure direction):
+          A. VALUE-FINGERPRINT KEY. Add a hash of the (normalized) param VALUES / payload to the scope key.
+             Identical calls share one bucket -> capped tight; each DISTINCT payload gets a fresh bucket.
+             + Cleanly separates (a) from (b).
+             - A model emitting N trivially-distinct payloads gets N buckets -> per-bucket cap never bites;
+               total request volume is then bounded only by a backstop (see RISK). Needs a normalizer so
+               cosmetic differences (whitespace, encoding) don't mint "new" payloads and defeat the cap.
+          B. HIGHER CEILING FOR ITERATING PROBES. Give xss_probe/sqli_probe/fetch_content a bigger
+             per-endpoint cap (e.g. 20-30). + trivial. - does NOT distinguish (a) from (b): a dumb identical
+             retry still burns the whole 30, and a lab needing >cap legitimate payloads still starves.
+             Just moves the wall.
+          C. TWO-TIER (recommended to evaluate). Key the RETRY count on the value-fingerprint with a TIGHT
+             cap (e.g. 2-3) for identical calls, AND impose a separate, higher DISTINCT-VALUE ceiling per
+             (endpoint,param) (e.g. ~25) so legitimate fuzzing is allowed but total is bounded. Most
+             precise; most code.
+          D. OUTCOME-AWARE. Count a retry against budget only when the prior attempt produced the SAME
+             result/verdict ("failed the same way"); a materially NEW result doesn't count. Most faithful
+             to the operator's words; needs a stored result-fingerprint per attempt and a sameness test.
+- RISK OF GETTING IT WRONG (both directions):
+          * TOO LOOSE -> reintroduces the 60-retry runaway: wasted turns, and -- more seriously -- a
+            REQUEST-VOLUME blowup against the target, which is a blast-radius / scope concern, not just
+            cost. It also MASKS OB-1 by letting the model spin instead of pausing.
+          * TOO TIGHT -> keeps starving legitimate fuzzing: the model cannot iterate enough payloads to
+            find the bug, gives up, and (as the OB-1 run showed) drops into over-deliberation -> idle_pause.
+            So an over-tight OB-2 directly FEEDS OB-1. These two bugs are coupled.
+- BACKSTOP CAVEAT: the comment at action_contract.py:149 leans on the stall detector
+          (MAX_STEPS_WITHOUT_PROGRESS=10, base_agent.py:2051) to bound cross-endpoint thrash -- but that
+          lives in the LEGACY planner's run_autonomous path. ASSISTANT mode (the lab harness) does not run
+          it; it only has max_steps + the idle pause. So any option that relies on "the stall detector will
+          catch the total" must FIRST confirm/add an equivalent no-progress bound in assistant mode, or the
+          loosening is unbounded there. This is itself part of the decision.
+- recommendation: option C or D (C is the pragmatic middle; D is the most correct), gated on adding an
+          assistant-mode no-progress bound. NO code until operator picks a direction.
+- status: needs-decision. Reported back to operator; awaiting direction before any implementation.
+- DECISION (operator, 2026-12-30): option (b) dedupe-aware -- "budget the repeats, not the attempts."
+  Key the per-endpoint budget on a hash of action+payload: each genuinely new payload against the same
+  param gets its own small allowance; a byte-identical repeat trips the cap fast. (a) a bigger flat
+  number just reintroduces thrashing; (c) more surface for little gain. Coupling: OB-1b's extra headroom
+  frees the model to emit MORE distinct payloads per param, faster -> makes OB-2 starvation WORSE -> fix
+  OB-2 BEFORE the next end-to-end run. => implemented below.
+
+### [2026-12-30 20:20 +05:00] claude-opus — OB-1b: raise autonomous-turn max_new_tokens 3072 -> 8192 (same branch/PR #8)
+- did:    core/assistant_loop.py -- added class const AUTONOMOUS_MAX_NEW_TOKENS=8192 (was a hardcoded
+          3072) and used it for the one autonomous reasoning turn. Kept alongside the OB-1 nudge.
+- SIZING (measured, not a blind double): parsed per-turn MODEL-ONLY output (stripping echoed engine
+          results) from logs/run_20261230_194119.log (the 3072 run). Two sharp modes:
+            * when the model LEADS with the tool block (front-load prompt working) it finishes in ~30-260
+              tokens; vs
+            * the 3 stuck turns launched a "Let me analyze the situation" monologue and were CUT OFF at
+              the 3072 cap STILL mid-analysis (turn 16 ended at "Key findings: 1. T..."), never reaching a
+              block -> at temp 0 it repeated the identical 13,479-char monologue -> idle_paused.
+          The balloon turns wanted well past 3072 and were nowhere near done, so I sized to comfortably
+          EXCEED that point rather than doubling: 8192 (2.67x) gives headroom above where the analysis was
+          still ramping up, without an unbounded ceiling.
+- COST/LATENCY: OpenRouter bills ACTUAL generated tokens, not the ceiling. So the ~vast majority of turns
+          (concise, block-first, <=260 tok) cost EXACTLY as before. Only a ballooning turn now spends more
+          -- which is the point (reach a block instead of dying at the cap). Worst case a runaway turn
+          costs/takes ~2.7x the old cap's tokens/time, now bounded at 8192 (was effectively the same wall,
+          just lower). Net expected cost increase per run is small and concentrated on the few turns that
+          previously failed outright.
+- verify: ISOLATED OB-1b run (OB-2 NOT yet in), logs/run_20261230_200010.log, fresh AngularJS lab
+          0a6f004b..., OpenRouter/nemotron. RESOLVED the over-deliberation pause:
+            + steps_run 30 (vs 16 at 3072, vs 8 pre-any-fix); 30 turns of real engine use (fetch_content
+              119, browser_exec 18, raw_http 10, xss_probe 1, self_script 3).
+            + ZERO truncated-at-cap turns, ZERO byte-identical monologue repeats, only 1 transient nudge
+              (vs 3 at 3072). The idle_paused failure mode did NOT recur -- the actual OB-1 bug is gone.
+            - Ended status=crashed, but on a TRANSIENT NETWORK error (RuntimeError: generate_raw LLM
+              failure: IncompleteRead -- OpenRouter dropped the connection mid-response at step 30), caught
+              gracefully by the never-die-silently guard. NOT the bug; a re-run would not reproduce it
+              deterministically.
+            - retry-budget rejections EXPLODED 40 -> 220: exactly the OB-1b<->OB-2 coupling the operator
+              predicted -- the freed model emitted far more distinct payloads, which the OLD per-param cap
+              mass-rejected. Validates fixing OB-2 before the next run.
+- files:  core/assistant_loop.py.
+- safety: prompt/loop level only; no gate/executor/scope/scrub change. tests/test_assistant_mode.py 39
+          passed (mocks make the token value irrelevant to them; the const is exercised live).
+- status: OB-1 over-deliberation pause RESOLVED by OB-1b (isolated run). Combined run with OB-2 pending.
+
+### [2026-12-30 20:25 +05:00] claude-opus — OB-2 IMPLEMENTED (dedupe-aware retry budget, per operator decision)
+- did:    Split the one overloaded scope function into TWO, because core/action_contract.endpoint_scope_key
+          was used with OPPOSITE intents by DC-A and DC-B (changing it for OB-2 broke a DC-B test):
+            1. endpoint_scope_key -- RESTORED to the original ENDPOINT SIGNATURE (path + param-NAME,
+               payload-agnostic). Used ONLY by the DC-B saturation guard (base_agent._endpoint_sig), which
+               WANTS payload variants on one endpoint to COLLAPSE so tunnel vision trips. Unchanged behavior.
+            2. call_fingerprint_key -- NEW, DEDUPE-AWARE: action_id + sha1 of the normalized (target +
+               params), i.e. the PAYLOAD. A byte-identical call shares a bucket (dumb repeat -> trips the
+               cap); a DIFFERENT payload on the same endpoint/param gets its OWN fresh bucket (legit
+               iteration). Used ONLY by the DC-A retry budget: command_executor Gate 0 and base_agent's
+               history-record both now compute endpoint_scope via call_fingerprint_key.
+          Lowered PER_ENDPOINT_RETRY_CAP 6 -> 3: now that a bucket holds only byte-identical repeats, the
+          "small allowance" before declaring dumb thrash should trip fast; still floored at the action's
+          own max_retries (self_script keeps 4). Updated the Gate-0 rejection message to guide the model to
+          CHANGE THE PAYLOAD (a new payload gets a fresh budget) rather than just "try another endpoint".
+- why:    OB-2: the old (path, param-NAME) budget collapsed every payload on one param into one bucket and
+          rejected the 7th -- 40 rejections at 3072, 220 at 8192 (OB-1b made it worse). Dedupe-aware budgets
+          the REPEATS not the ATTEMPTS: kills the DC-A 60x-identical-thrash runaway while freeing legitimate
+          single-param fuzzing.
+- RISK (both directions, per the writeup): too loose -> 60-retry runaway + request-volume blast radius +
+          masks OB-1; too tight -> starves fuzzing -> feeds OB-1. Dedupe-aware threads this: identical
+          thrash still capped (tight), distinct payloads flow (not starved). Residual: many trivially-
+          distinct payloads are each a fresh bucket, bounded by max_steps (assistant mode has no
+          no-progress stall detector -- flagged OB-3 candidate; max_steps is the current bound).
+- files:  core/action_contract.py (endpoint_scope_key restored + new call_fingerprint_key + cap 6->3 +
+          DYNAMIC_PROBE docstrings); ll-finetuning/rag/core/command_executor.py (Gate 0 -> call_fingerprint_key
+          + rejection message); agents/base_agent.py (history-record -> call_fingerprint_key);
+          tests/test_dc1_capability.py (dedupe-aware scope test + DC-B signature guard test + 2 OB-2
+          regression tests: distinct payloads don't exhaust; byte-identical repeat still trips).
+- safety: MUST-PRESERVE intact -- risk-tier gate, egress proxy, scope-lock, Tier-2 human approval, blind
+          scrub all unchanged; this only changes retry-budget SCOPING (still only ever REJECTS, first
+          attempt in each bucket always allowed). DC-B saturation guard behavior preserved (endpoint_scope_key
+          restored + guard test added).
+- tests:  tests/test_dc1_capability.py + test_fetch_content.py + test_assistant_mode.py = 77 passed. ruff:
+          ZERO new findings (per-file counts identical to committed baseline).
+- status: done on branch fix/ob1-over-deliberation-pause. Combined OB-1b+OB-2 end-to-end run launched to
+          verify the rejection count drops and the run progresses without starvation. Result appended next.

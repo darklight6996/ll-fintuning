@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 from core.scope import Scope
 from core.action_contract import (
     ActionDefinition, AIActionProposal, ActionRegistry,
-    endpoint_scope_key, is_dynamic_probe, PER_ENDPOINT_RETRY_CAP,
+    endpoint_scope_key, call_fingerprint_key, is_dynamic_probe, PER_ENDPOINT_RETRY_CAP,
 )
 from core.command_executor import CommandExecutor
 from core.investigation import EvidenceStore, Observation
@@ -74,7 +74,8 @@ def _hist_entry(action_id, url):
     return {
         "action_id": action_id,
         "status": "failed",
-        "endpoint_scope": endpoint_scope_key(action_id, "10.0.0.5", params),
+        # Gate 0 compares against the DEDUPE-AWARE call fingerprint (OB-2).
+        "endpoint_scope": call_fingerprint_key(action_id, "10.0.0.5", params),
     }
 
 
@@ -124,14 +125,61 @@ def test_dca_recon_sweep_still_hits_global_cap():
     assert res["rejection_category"] == "retry_budget_exhausted"
 
 
-def test_dca_scope_key_distinguishes_endpoints_not_script_noise():
-    """endpoint_scope_key keys on endpoint path + param NAME, so two attempts on
-    the SAME endpoint share a key (capped) while a NEW endpoint differs."""
+def test_dca_scope_key_is_dedupe_aware_payload_fingerprint():
+    """OB-2 (2026-12-30): endpoint_scope_key now keys on action + a fingerprint of
+    the PAYLOAD. A byte-identical call shares a budget (dumb repeat -> trips the
+    cap); a DIFFERENT payload against the same endpoint/param gets its OWN fresh
+    budget (legitimate iteration); a different endpoint differs too. (This
+    deliberately reverses the earlier path+param-NAME keying, which collapsed all
+    payload variants on one param into one bucket and starved single-param fuzzing.)"""
+    ident1 = call_fingerprint_key("self_script", "h", {"code": "requests.get('https://h/login?user=1')"})
+    ident2 = call_fingerprint_key("self_script", "h", {"code": "requests.get('https://h/login?user=1')"})
+    diff_payload = call_fingerprint_key("self_script", "h", {"code": "requests.get('https://h/login?user=2')"})
+    diff_endpoint = call_fingerprint_key("self_script", "h", {"code": "requests.get('https://h/admin')"})
+    assert ident1 == ident2          # byte-identical call -> same bucket (repeat is budgeted)
+    assert ident1 != diff_payload    # NEW payload, same endpoint/param -> fresh bucket (OB-2 win)
+    assert ident1 != diff_endpoint   # different endpoint -> fresh bucket
+
+
+def test_endpoint_scope_key_is_the_dcb_signature_that_collapses_payloads():
+    """GUARD: endpoint_scope_key is the DC-B saturation SIGNATURE, NOT the retry
+    budget. It must keep COLLAPSING payload variants on the same endpoint/param
+    into one key (so tunnel vision on one endpoint still trips), while
+    distinguishing a different endpoint. (Do not 'fix' it to be payload-aware --
+    that is call_fingerprint_key's job; see test above.)"""
     a1 = endpoint_scope_key("self_script", "h", {"code": "requests.get('https://h/login?user=1')"})
     a2 = endpoint_scope_key("self_script", "h", {"code": "import x\nrequests.get('https://h/login?user=2')"})
     b = endpoint_scope_key("self_script", "h", {"code": "requests.get('https://h/admin')"})
-    assert a1 == a2          # same endpoint+param -> same budget (irrelevant code diffs ignored)
-    assert a1 != b           # different endpoint -> fresh budget
+    assert a1 == a2          # same endpoint+param, different value -> SAME signature (collapses)
+    assert a1 != b           # different endpoint -> different signature
+
+
+def test_ob2_distinct_payloads_on_one_param_do_not_exhaust():
+    """OB-2 core win: many DISTINCT payloads against the SAME endpoint+param must
+    NOT exhaust the budget -- this is legitimate single-param fuzzing (the live
+    AngularJS run tried dozens of ?search= payloads). Each distinct payload is its
+    own bucket, so a brand-new payload still runs even after many prior ones."""
+    ex = CommandExecutor(read_only=False)
+    base = "https://10.0.0.5/?search="
+    history = [_hist_entry("http_probe", base + f"payload{i}") for i in range(25)]  # 25 distinct
+    res = ex.execute_action(proposal=_dyn_proposal("http_probe", base + "payloadNEW"),
+                            registry=_dyn_registry("http_probe"), scope=_scope(),
+                            execution_history=history, mode="automated")
+    assert res.get("rejection_category") != "retry_budget_exhausted"
+    assert res["status"] == "success", res.get("rejection_reason")
+
+
+def test_ob2_byte_identical_repeat_still_trips_the_cap():
+    """OB-2 preserves DC-A's intent: re-issuing the BYTE-IDENTICAL call still trips
+    the (small) cap, so dumb thrashing of a dead action is still killed."""
+    ex = CommandExecutor(read_only=False)
+    url = "https://10.0.0.5/?search=samepayload"
+    history = [_hist_entry("http_probe", url) for _ in range(PER_ENDPOINT_RETRY_CAP)]
+    res = ex.execute_action(proposal=_dyn_proposal("http_probe", url),
+                            registry=_dyn_registry("http_probe"), scope=_scope(),
+                            execution_history=history, mode="automated")
+    assert res["status"] == "rejected"
+    assert res["rejection_category"] == "retry_budget_exhausted"
 
 
 # ---------------------------------------------------------------------------

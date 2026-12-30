@@ -143,12 +143,17 @@ DYNAMIC_PROBE_ACTIONS = frozenset({
     "xss_probe", "sqli_probe", "idor_probe",
 })
 
-# Per-(action, endpoint/param) retry cap for dynamic probes. Deliberately higher
-# than the typed engines' default max_retries (2) and self_script's (4): the goal
-# is "more retries, scoped per endpoint," NOT infinite. Cross-endpoint thrash is
-# still caught by the stall detector (MAX_STEPS_WITHOUT_PROGRESS in base_agent).
-PER_ENDPOINT_RETRY_CAP = 6
+# OB-2 (2026-12-30): with the DEDUPE-AWARE key (see call_fingerprint_key), a bucket
+# now holds only BYTE-IDENTICAL repeats of one call, so this is the small allowance
+# for re-issuing the EXACT same payload before it is declared dumb thrash -- lowered
+# from 6 to 3 so an identical repeat trips fast. It is still floored at the action's
+# own max_retries (so self_script keeps 4), and a genuinely new payload always gets
+# its own fresh bucket. Broader runaway (many trivially-distinct payloads) is the
+# stall detector's job (MAX_STEPS_WITHOUT_PROGRESS in base_agent) + max_steps.
+PER_ENDPOINT_RETRY_CAP = 3
 
+# Used by endpoint_scope_key (the DC-B saturation SIGNATURE -- "same endpoint from
+# free text"), NOT by the DC-A retry budget (which uses call_fingerprint_key).
 _SCOPE_PATH_RE = re.compile(r"/[a-z0-9][a-z0-9._\-/]*", re.IGNORECASE)
 _SCOPE_PARAMEQ_RE = re.compile(r"([a-zA-Z][\w\-]*)\s*=")
 _SCOPE_PARAM_NAME_KEYS = ("param", "parameter", "name", "field")
@@ -156,21 +161,23 @@ _SCOPE_PARAM_NAME_KEYS = ("param", "parameter", "name", "field")
 
 def is_dynamic_probe(action_id: Optional[str]) -> bool:
     """True for the universal/dynamic probes whose retry budget is scoped
-    per-endpoint rather than globally by action_id (DC-A)."""
+    per DISTINCT call (action+payload fingerprint, OB-2) rather than globally by
+    action_id (DC-A). A byte-identical repeat is budgeted; a new payload is not."""
     return bool(action_id) and action_id in DYNAMIC_PROBE_ACTIONS
 
 
 def endpoint_scope_key(action_id: Optional[str], target: Any, parameters: Any) -> str:
     """
-    Stable identity for "the SAME engine against the SAME endpoint/param".
+    ENDPOINT SIGNATURE: "the SAME endpoint/param" regardless of payload. Keyed on
+    the endpoint PATHS and PARAMETER NAMES found in the target/params (NOT the
+    payload values), so two references to the same endpoint share a key even when
+    their free-text/body differs. Used by the DC-B saturation guard
+    (base_agent._endpoint_sig) to detect tunnel vision on ONE endpoint.
 
-    The key is built from the endpoint PATHS and PARAMETER NAMES found in the
-    target plus the string parameter VALUES -- NOT from the full script/body as
-    an opaque blob. So a model re-running a failing self_script (or raw_http,
-    ssrf_probe, ...) against the SAME endpoint+param shares one key and is capped,
-    while a genuinely NEW endpoint/param gets a fresh budget. Returns a JSON-safe,
-    hashable string so it can be stored in execution-history entries and compared
-    directly in Gate 0.
+    This is NOT the retry-budget key -- that is call_fingerprint_key (OB-2), which
+    is payload-aware. Keep the two distinct: the saturation guard wants payload
+    variants on one endpoint to COLLAPSE (tunnel vision), while the retry budget
+    wants them SEPARATE (legitimate iteration).
     """
     parts: List[str] = [str(target or "")]
     for v in (parameters or {}).values():
@@ -193,6 +200,52 @@ def endpoint_scope_key(action_id: Optional[str], target: Any, parameters: Any) -
         ",".join(paths),
         ",".join(sorted(pnames)),
     ])
+
+
+def call_fingerprint_key(action_id: Optional[str], target: Any, parameters: Any) -> str:
+    """
+    OB-2 (2026-12-30) -- DEDUPE-AWARE retry-budget identity: "the SAME engine
+    issuing the SAME call". The key is action_id + a fingerprint of the NORMALIZED
+    (target + parameters), i.e. of the actual PAYLOAD. Consequences for the Gate-0
+    budget (command_executor):
+
+      * a BYTE-IDENTICAL repeat -> same key -> shares one small budget bucket, so
+        a model re-issuing a call that already failed the same way trips the cap
+        fast (this preserves exactly what DC-A/PR #6 was built for: kill dumb
+        thrashing of a dead action); while
+      * a genuinely DIFFERENT payload/value against the same endpoint+param -> a
+        DIFFERENT key -> its OWN fresh budget, so legitimate single-param
+        iteration (e.g. fuzzing AngularJS sandbox-escape variant N against
+        ?search=) is NOT starved. The earlier design budgeted by endpoint+param
+        NAME, collapsing every payload variant on one param into a single bucket
+        and rejecting the 7th distinct payload (observed live 2026-12-30: 40
+        fetch_content rejections on one ?search= param).
+
+    Different endpoint likewise yields a different key (the endpoint is part of the
+    fingerprinted target/params). Returns a compact JSON-safe hashable string for
+    storage in execution-history entries and direct Gate-0 comparison.
+
+    Deliberate tradeoff (per operator decision, OB-2): cosmetic, non-identical
+    differences (whitespace, a trivially bumped value) do mint a fresh bucket. That
+    is acceptable -- those are still DISTINCT requests, bounded by max_steps -- and
+    it is the price of not starving real iteration. Only byte-identical thrash is
+    budgeted here; broader runaway is the stall detector's job.
+    """
+    norm: Dict[str, Any] = {}
+    for k, v in (parameters or {}).items():
+        if isinstance(v, (dict, list)):
+            try:
+                v = json.dumps(v, default=str, sort_keys=True)
+            except Exception:
+                v = repr(v)
+        elif not isinstance(v, str):
+            v = str(v)
+        norm[str(k)] = v
+    # sort_keys makes param ORDER irrelevant (not a payload difference) while the
+    # VALUES -- the payload bytes -- are kept exact so distinct payloads differ.
+    blob = json.dumps({"t": str(target or ""), "p": norm}, sort_keys=True, default=str)
+    digest = hashlib.sha1(blob.encode("utf-8", "replace")).hexdigest()[:16]
+    return f"{action_id or ''}|{digest}"
 
 
 def action_is_unlocked(defn, open_vuln_classes, any_suspicion_exists: bool) -> bool:
