@@ -412,6 +412,10 @@ def build_bug_bounty_registry() -> ActionRegistry:
     registry.register(HTTP_PROBE, build_http_probe)
     from agents.common.browser_primitive import BROWSER_PROBE, build_browser_probe
     registry.register(BROWSER_PROBE, build_browser_probe)
+    # Read-only content reader (returns a bounded body snippet / a named field such
+    # as a CSRF token). Makes no vuln claim; satisfies_phase=False.
+    from agents.common.fetch_primitive import FETCH_CONTENT, build_fetch_content
+    registry.register(FETCH_CONTENT, build_fetch_content)
     # Deterministic typed engines (matching single_host_mode.py parity).
     from agents.common.raw_http_authoring import RAW_HTTP, build_raw_http
     registry.register(RAW_HTTP, build_raw_http)
