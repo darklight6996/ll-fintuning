@@ -232,6 +232,7 @@ class LLMService:
         import time as _time
         import urllib.error
         import urllib.request
+        self.last_finish_reason = None  # OB-1: reset so a thrown call can't leak a stale reason
         messages = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
@@ -280,6 +281,12 @@ class LLMService:
                 content = msg.get("content") or ""
                 # GUI BUG 6: expose real token/cost usage for the spend counter.
                 self.last_usage = obj.get("usage") or {}
+                # OB-1 (2026-12-30): expose the completion's finish_reason ("length"
+                # when the model was TRUNCATED at the token cap) so the assistant loop
+                # can tell "the model chose to stop" from "the model got cut off before
+                # it could emit a tool block" and nudge accordingly. Read-only
+                # telemetry, same posture as last_usage/last_reasoning -- no gate.
+                self.last_finish_reason = (choices[0].get("finish_reason") if choices else None)
                 # ASSISTANT-MODE (2026-12-06): do NOT silently drop the model's
                 # reasoning. Expose message.reasoning / reasoning_content / thinking
                 # on the service (self.last_reasoning) so the free-reasoning copilot
@@ -322,6 +329,7 @@ class LLMService:
         """
         import json as _json
         import urllib.request
+        self.last_finish_reason = None  # OB-1: reset so a thrown call can't leak a stale reason
         messages = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
@@ -347,6 +355,10 @@ class LLMService:
                 obj = _json.loads(resp.read().decode("utf-8"))
             msg = obj.get("message") or {}
             content = msg.get("content") or ""
+            # OB-1 (2026-12-30): Ollama reports done_reason ("length" when truncated
+            # at num_predict). Mirror the OpenRouter finish_reason exposure so the
+            # assistant loop can detect a cut-off turn. Read-only telemetry; no gate.
+            self.last_finish_reason = obj.get("done_reason")
             # ASSISTANT-MODE (2026-12-06): capture the model's reasoning instead of
             # discarding it -- message.thinking (newer Ollama) AND any inline
             # <think>..</think> -- exposed via self.last_reasoning. Content is still

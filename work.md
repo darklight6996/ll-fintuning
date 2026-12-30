@@ -3651,3 +3651,47 @@ history and training trajectories). Implementation log entry appended below afte
           into", awaiting go-ahead). No MUST-PRESERVE item touched.
 - next:   operator: approve the OB-1 fix (empty-turn nudge + lead-with-action prompt + optional
           truncation-aware re-prompt / higher max_new_tokens) to land as the next branch.
+
+### [2026-12-30 20:05 +05:00] claude-opus — OB-1 fix: over-deliberation idle_paused (truncated prose, no tool block)
+- did:    Implemented the OB-1 fix diagnosed last entry, prompt/loop level only (3 parts):
+          1. core/assistant_loop._autonomous_turn: on a turn that yields NO runnable block (pure
+             over-deliberation, NOT a deliberate ask_operator), append a self-correction NUDGE to the
+             transcript so the NEXT turn's prompt steers the model to ACT. The nudge rides the transcript
+             into _build_prompt, so the next turn's prompt is no longer byte-identical -- this directly
+             breaks the deterministic identical-repeat that produced the pause.
+          2. _ASSISTANT_SYSTEM_PROMPT (HOW TO ACT): front-load the tool block -- LEAD each acting turn
+             with ONE fenced tool block at the TOP, reasoning AFTER, so a clipped reply can't lose the
+             action; and "each turn produce exactly one block, don't spend a whole turn on prose."
+          3. Truncation detection: capture finish_reason as read-only telemetry on LLMService
+             (self.last_finish_reason, reset at generate entry, set from OpenRouter choices[0].finish_reason
+             and Ollama done_reason -- same posture as last_usage/last_reasoning). _autonomous_turn reads
+             it via _get_llm_router() (getattr default None, so non-OpenRouter/local backends are safe).
+          CHOICE (part 3 was "re-prompt on finish_reason==length" OR "raise max_new_tokens" -- justify):
+          chose RE-PROMPT (the truncation-aware nudge). It is strictly more robust than a bigger cap
+          because (a) it ALSO breaks the identical-repeat -- a larger cap would still let the model emit
+          the same no-block monologue twice and pause silently; and (b) it works however verbose the
+          model is, instead of merely lowering truncation odds. When finish_reason=="length" the nudge
+          says the reply was CUT OFF and to lead with the block; otherwise a generic "emit a block now".
+          Left IDLE_PAUSE_TURNS=2 unchanged (faithful to the diagnosis): the nudge fires on the first
+          empty turn (idle->1), giving the model one corrected turn before a 2nd empty turn pauses.
+- why:    close OB-1: the model made real progress on the AngularJS lab but burned its whole
+          max_new_tokens=3072 on prose and was truncated before any tool block (turns 8&9 of
+          logs/run_20261230_190658.log ended at the IDENTICAL mid-sentence point); with nothing changing
+          between turns it repeated verbatim -> idle_paused.
+- files:  core/assistant_loop.py (system prompt + _autonomous_turn nudge/finish_reason);
+          ll-finetuning/rag/core/services/llm_service.py (last_finish_reason telemetry, both backends;
+          root rag/... is the same file via symlink -- edited once). tests/test_assistant_mode.py (+5
+          OB-1 tests). logs/BACKLOG.md updated (OB-1 -> done).
+- safety: prompt/loop + read-only backend telemetry ONLY. CommandExecutor.execute_action, the
+          evidence/confirmation gates, scope-locking and blind-mode scrubbing are all UNTOUCHED -- every
+          action still routes through the gated executor exactly as before. No MUST-PRESERVE item weakened.
+- tests:  tests/test_assistant_mode.py 39 passed (34 existing + 5 new: truncation-aware nudge emitted;
+          generic nudge when finish_reason!=length; 2nd identical truncation does NOT silently repeat
+          [nudge per empty turn + next prompt differs]; end-to-end headless run pauses visibly with the
+          nudge present; llm_service exposes finish_reason=="length"). Adjacent suites green:
+          assistant_loop_context/autonomous_framework/assistant_recon/assistant_memory 53 passed;
+          llm_service_openrouter/m2_planner_override/dc2_context/functional_audit/audit_remediation_10
+          46 passed. ruff: ZERO new findings (same 2 assistant_loop + 3 llm_service pre-existing, just
+          line-shifted; my added lines clean).
+- status: done on branch fix/ob1-over-deliberation-pause (off main 5ba9953a). Independent of the docs
+          branch. Next: re-run the AngularJS lab end-to-end to confirm it no longer idle-pauses there.
