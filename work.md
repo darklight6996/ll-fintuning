@@ -3850,3 +3850,37 @@ history and training trajectories). Implementation log entry appended below afte
           ZERO new findings (per-file counts identical to committed baseline).
 - status: done on branch fix/ob1-over-deliberation-pause. Combined OB-1b+OB-2 end-to-end run launched to
           verify the rejection count drops and the run progresses without starvation. Result appended next.
+
+### [2026-12-30 20:40 +05:00] claude-opus — COMBINED OB-1b+OB-2 verification (honest: bug class RESOLVED; lab itself NOT solved)
+- run:    logs/run_20261230_202145.log, same AngularJS lab 0a6f004b..., OpenRouter/nemotron, both fixes in.
+- THE TWO TARGETED BUGS ARE RESOLVED (not partial):
+          * OB-1/OB-1b -- 0 nudges, 0 CUT OFF, 0 truncated-at-cap turns, 0 byte-identical repeats. No
+            over-deliberation pause at all. The pause bug is gone.
+          * OB-2 -- retry-budget rejections = 6 (vs 40 @3072, 220 @8192-without-OB2). The dedupe-aware
+            budget let the model's many DISTINCT ?search= payloads flow; only byte-identical repeats
+            tripped (6, exactly as designed). Starvation gone.
+          * Progress: solved-shaped in 8 steps -- status=proven, findings_count=1, proven_findings=1,
+            error=None. actions: fetch_content 74, browser_probe 7, browser_exec 1, raw_http 3,
+            record_finding 1.
+- HONEST CAVEAT -- "proven finding" is NOT "lab solved":
+          * The finding is a LEGITIMATE engine-confirmed reflected XSS (NOT an inflated diff): browser_exec
+            returned {"executed": true, "marker_seen": true}, and _confirmation_strength trusts an engine
+            verdict -> proven is correct per the rigor gate.
+          * BUT the SAME browser_exec console logs show "[labHeader] Lab status: unsolved", and the model's
+            own reasoning says it found "a reflected XSS via JavaScript injection in the script tag, NOT an
+            AngularJS sandbox escape." So the agent proved A real XSS (payload test';alert(1)// breaking a
+            JS string literal, alert fired) but NOT the lab's intended AngularJS-sandbox-escape solve, and
+            PortSwigger did not flip the lab. The earlier 'solved' keyword match was ps-lab-NOTsolved.svg
+            in the recon list -- a false positive; do not read it as a solve.
+- OB-4 (new observation, NOT this PR's scope, needs-review later): the framework reported PROVEN while the
+          lab's own header reads UNSOLVED. Either (a) a genuine valid XSS that PortSwigger's narrow
+          solve-detection for this lab doesn't credit, or (b) browser_exec's marker_seen can read true
+          without a genuine page-context alert (a confirmation-rigor false-positive risk). Orthogonal to
+          OB-1b/OB-2 (those only touch token budget + retry scoping; the confirmation path is unchanged).
+          Logged for a human eye; NOT fixed here.
+- MERGE DECISION: the BUG CLASS this branch targets (over-deliberation pause OB-1/OB-1b + retry starvation
+          OB-2) is conclusively RESOLVED and verified, zero regressions, 77 tests green, rejections 220->6,
+          no pause. That is the merge criterion -> MERGING PR #8. The lab-not-solved / OB-4 item is a
+          separate capability+rigor question, not a regression and not what this PR fixes.
+- status: RESOLVED (OB-1/OB-1b/OB-2). Merging PR #8. OB-4 left OPEN for review. Lab solve NOT achieved
+          (honest) -- a real XSS was proven, the intended AngularJS solve was not.
