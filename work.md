@@ -4007,3 +4007,19 @@ history and training trajectories). Implementation log entry appended below afte
 - status: implemented + tested (incl. bug-catching proof) + documented; branch pushed; NOT merged (merges
   as a stack with / after OB-4). OB-5 resolved. (Gate-6 being dead in assistant mode -- no action_identity
   stored -- is a separate latent item, noted but out of OB-5's scope.)
+
+### [2027-01-02 00:40 +05:00] claude-opus — OB-5 LIVE confirmatory run (fresh AngularJS instance) — per-endpoint budget now FIRES
+- context: the [00:45] entry's live check was skipped (no instance). Operator then supplied a fresh
+  instance; ran it on the fix/ob5 branch (fixed code). Backend confirmed openrouter/nemotron (not cpu);
+  gui/.env sourced into the launch only. run_portswigger_lab.py --blind --max-steps 25,
+  PENTEST_LAB_AUTO_APPROVE_DANGEROUS=1 + PENTEST_ENABLE_SELF_SCRIPTING=1, scope locked. Log:
+  logs/run_20270102_003440.log (396 KB, non-empty). RESULT idle_paused, 14 steps, findings_count=4,
+  proven_findings=0, leads=2, +2 identified_unproven; lab not solved.
+- CONFIRMATION (the OB-5 fix working live): Gate-0 per-endpoint budget rejections ("this EXACT call ...
+  attempted 3/3 ... CHANGE the payload") FIRED 4x on fetch_content (cap=3, keyed on call_fingerprint_key),
+  vs ZERO in the broken run run_20261230_202145.log. fetch_content success/budget-rejected: 80/0 (broken)
+  -> 51/4 (fixed). Distinct payloads/endpoints still flowed (51 fetch_content successes; sqli_probe 16x /
+  xss_probe 2x across params -- no single-param starvation). Gate-6 "for this action identity" rejections:
+  0 in both (Gate-6 stays inert in assistant mode -- the separate latent item, unchanged here).
+- net: OB-5 live-confirmed in addition to the unit proof. Budget went from effectively OFF (0 per-endpoint
+  rejections) to ON (4, at the 3/3 cap) on the primary path, without starving legitimate iteration.
