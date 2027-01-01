@@ -743,5 +743,96 @@ def test_ob4_execution_history_fields_reads_real_browser_exec_verdict():
     assert BaseAgent._execution_history_fields("fetch_content", _OB4_URL, {}, res_true) == {}
 
 
+# ---------------------------------------------------------------------------
+# OB-5: the assistant-mode history writer must key the per-endpoint retry budget
+# (the `endpoint_scope` field) on call_fingerprint_key -- the SAME value
+# command_executor Gate-0 computes as `this_scope` and the legacy writer stores.
+# Before the fix it wrote endpoint_scope_key (payload-AGNOSTIC), so Gate-0's
+# `h["endpoint_scope"] == call_fingerprint_key(...)` never matched and the OB-2
+# per-endpoint budget was effectively OFF in assistant mode -- the primary path
+# (lab harness / run_target / GUI). Gate-6 (keyed on action_identity) cannot cover
+# for it here: the assistant writer stores no action_identity, so Gate-6 counts 0
+# and never fires in assistant mode either. These tests therefore drive the REAL
+# AssistantLoop._run_engine history-writer + the real gated executor (NOT the
+# _hist_entry bypass that gave OB-2's tests false confidence): on the buggy writer
+# the cap never trips, so they fail; on the fix they pass.
+# ---------------------------------------------------------------------------
+
+def _budget_loop():
+    return AssistantLoop(_agent(), _benign_registry(), _Chat([]), advisor=_Advisor(), max_steps=50)
+
+
+def _budget_cap(loop):
+    from core.action_contract import PER_ENDPOINT_RETRY_CAP
+    return max(PER_ENDPOINT_RETRY_CAP, loop.registry.get("http_probe").max_retries)
+
+
+def test_ob5_assistant_budget_rejects_byte_identical_repeat_after_cap():
+    from core.action_contract import call_fingerprint_key
+    from core.assistant_loop import AssistantAction
+    loop = _budget_loop()
+    cap = _budget_cap(loop)
+    tgt = "http://h.example/search?q=PAYLOAD_A"
+    act = AssistantAction(kind="engine", action_id="http_probe", parameters={"target": tgt})
+
+    # The first `cap` byte-identical calls all run through the gated executor.
+    for _ in range(cap):
+        assert loop._run_engine_captured(act)["status"] == "success"
+
+    # Each wrote a history entry whose retry-budget field is the PAYLOAD-SPECIFIC
+    # call_fingerprint_key -- exactly the value Gate-0 compares against (the fix).
+    hist = loop.agent.session_mgr.state["autonomous_execution_history"]
+    want = call_fingerprint_key("http_probe", tgt, {"target": tgt})
+    assert [h["endpoint_scope"] for h in hist] == [want] * cap
+
+    # The (cap+1)-th byte-identical repeat now trips the per-endpoint budget.
+    out = loop._run_engine_captured(act)
+    assert out["status"] == "rejected"
+    assert "retry budget exhausted" in out["display"].lower()
+    assert "budget" in (hist[-1]["rejection_reason"] or "").lower()
+
+
+def test_ob5_distinct_payload_on_same_param_gets_fresh_budget():
+    from core.assistant_loop import AssistantAction
+    loop = _budget_loop()
+    cap = _budget_cap(loop)
+    base = "http://h.example/search?q="
+    a = AssistantAction(kind="engine", action_id="http_probe", parameters={"target": base + "AAAA"})
+
+    # Exhaust the budget for payload A on ?q=.
+    for _ in range(cap):
+        assert loop._run_engine_captured(a)["status"] == "success"
+    assert loop._run_engine_captured(a)["status"] == "rejected"
+
+    # A genuinely DIFFERENT payload on the SAME endpoint+param mints a fresh
+    # bucket and is ADMITTED -- legitimate single-param iteration is not starved.
+    b = AssistantAction(kind="engine", action_id="http_probe", parameters={"target": base + "BBBB"})
+    assert loop._run_engine_captured(b)["status"] == "success"
+
+
+def test_ob5_retry_key_is_payload_specific_and_distinct_from_ob4_locus_key():
+    """The two keys are deliberately different and must not be conflated: the retry
+    budget is payload-SPECIFIC (call_fingerprint_key), while OB-4's execution-
+    corroboration locus is payload-AGNOSTIC (endpoint_scope_key). Two distinct
+    payloads on ONE endpoint+param collapse under the locus key (so OB-4 still
+    corroborates the endpoint) yet split under the retry key (so the budget does not
+    starve iteration). The real writer stores the retry key in `endpoint_scope`; it
+    leaves OB-4's separate exec_scope field (endpoint_scope_key) untouched."""
+    from core.action_contract import call_fingerprint_key
+    from core.assistant_loop import AssistantAction
+    tA, tB = "http://h.example/search?q=AAAA", "http://h.example/search?q=BBBB"
+    pA, pB = {"target": tA}, {"target": tB}
+
+    assert _esk("http_probe", tA, pA) == _esk("http_probe", tB, pB)        # same locus (OB-4)
+    assert call_fingerprint_key("http_probe", tA, pA) != \
+        call_fingerprint_key("http_probe", tB, pB)                         # distinct buckets (budget)
+
+    loop = _budget_loop()
+    loop._run_engine(AssistantAction(kind="engine", action_id="http_probe", parameters=pA))
+    entry = loop.agent.session_mgr.state["autonomous_execution_history"][-1]
+    assert entry["endpoint_scope"] == call_fingerprint_key("http_probe", tA, pA)   # the fix
+    assert entry["endpoint_scope"] != _esk("http_probe", tA, pA)                   # not the locus key
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

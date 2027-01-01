@@ -3969,3 +3969,41 @@ history and training trajectories). Implementation log entry appended below afte
     offline control [2026-12-30 22:35] remains the proof of the positive path. LIVE-VERIFICATION STEP:
     DONE (invariant held; no false positive). Branch fix/ob4-... unchanged; NOT merged (review still due).
     Follow-up OB-6 filed for the stored-XSS inject/render endpoint-locus false negative.
+
+### [2027-01-02 00:45 +05:00] claude-opus — OB-5 FIX: assistant-mode retry-budget key mismatch (branch fix/ob5-assistant-budget-key-mismatch, off fix/ob4-... HEAD 21c9beff)
+- does NOT touch the confirmation path; a retry-budget consistency fix only. Branched OFF fix/ob4-... (not
+  main) because OB-4 rewrote this exact history-writer block, so the two compose / merge as a stack.
+- problem (OB-5 diagnosis [2026-12-30 21:20]): command_executor Gate-0 compares
+  `h["endpoint_scope"] == call_fingerprint_key(action_id, target, params)`, and the LEGACY writer
+  (base_agent.py ~2420) already stored call_fingerprint_key -- but the ASSISTANT writer
+  (core/assistant_loop.py :658) still stored endpoint_scope_key (payload-AGNOSTIC). The two formats never
+  matched -> prior_attempts_scoped always 0 -> Gate-0 never rejected. Gate-6 can't cover for it in
+  assistant mode either: the assistant writer stores no `action_identity`, so Gate-6's count is also always
+  0. Net: BOTH budget gates were dead on the primary path (lab harness / run_target / GUI).
+- fix: core/assistant_loop.py -- import call_fingerprint_key (was endpoint_scope_key) at :633, and write
+  the retry-budget `endpoint_scope` field with call_fingerprint_key at :658, mirroring Gate-0 and the
+  legacy writer exactly. OB-4's SEPARATE exec_scope/exec_confirmed fields (:662, via
+  _execution_history_fields) were left exactly as OB-4 left them -- they intentionally use
+  endpoint_scope_key (payload-agnostic locus) for execution corroboration, a different purpose. Legacy
+  writer (base_agent.py ~2420) confirmed already correct + unchanged.
+- tests: tests/test_assistant_mode.py +3 OB-5 cases that drive the REAL AssistantLoop._run_engine history-
+  writer through the real gated executor (NOT _hist_entry -- that bypass is why OB-2's tests missed this):
+  (i) byte-identical repeat of a dynamic probe REJECTED after the per-endpoint cap with
+  "retry budget exhausted"; (ii) a DISTINCT payload on the same endpoint+param gets a fresh bucket and is
+  ADMITTED; (iii) the retry key is payload-specific (call_fingerprint_key) and distinct from OB-4's
+  payload-agnostic locus key (endpoint_scope_key), and the real writer stores the retry key in
+  endpoint_scope. PROOF IT CATCHES THE BUG: with the fix stashed (buggy endpoint_scope_key writer) all 3
+  FAIL (stored `http_probe|/h.example/search|q` != Gate-0's `http_probe|<sha>`); with the fix all 3 PASS.
+- suites (no LLM, output shown): test_assistant_mode + test_action_id_retry_budget_gate0 +
+  test_confirmation_rigor + record_finding_strength + rigor_positive_signal + validation_rigor + d2_oob +
+  dc1 + dc4 = 139 passed; assistant_loop_context + assistant_memory + assistant_recon + audit_remediation_10
+  + functional_audit_fixes + investigator_cognition = 49 passed. OB-4+OB-5 subset = 11 passed. ruff: zero
+  NET-new findings on both touched files (Found 2 == base 2 each; remainder is pre-existing mid-file-import
+  backlog).
+- live check: SKIPPED -- no fresh lab instance available (prior instance 0a3000a0... expired, HTTP 000; no
+  new URL for this task). Per the task, the unit test is the required proof; the live run is confirmatory.
+- docs: CLAUDE.md/AGENTS.md unchanged -- their executor-pipeline text is generic and still accurate (neither
+  claimed the budget was/ wasn't active in assistant mode), so nothing was inaccurate to correct.
+- status: implemented + tested (incl. bug-catching proof) + documented; branch pushed; NOT merged (merges
+  as a stack with / after OB-4). OB-5 resolved. (Gate-6 being dead in assistant mode -- no action_identity
+  stored -- is a separate latent item, noted but out of OB-5's scope.)

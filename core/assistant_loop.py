@@ -630,7 +630,7 @@ class AssistantLoop:
         ALREADY-scrubbed full observation text so the recon pre-pass can parse facts
         from it without a second run or a second scrub. Keys: status, display,
         scrubbed_full."""
-        from core.action_contract import AIActionProposal, is_dynamic_probe, endpoint_scope_key
+        from core.action_contract import AIActionProposal, is_dynamic_probe, call_fingerprint_key
         params = dict(action.parameters or {})
         target = params.get("target") or getattr(self.agent.scope, "target", "") or ""
         proposal = AIActionProposal(
@@ -655,7 +655,15 @@ class AssistantLoop:
         # successful self_script then a history-writer error killed the whole run).
         try:
             try:
-                scope_key = (endpoint_scope_key(action.action_id, target, params)
+                # OB-5: the retry-budget field MUST be the payload-SPECIFIC
+                # call_fingerprint_key, identical to command_executor Gate-0's
+                # `this_scope` and the legacy writer (base_agent.py ~2420); writing
+                # endpoint_scope_key here made Gate-0's `==` never match in assistant
+                # mode, so the OB-2 per-endpoint budget was effectively OFF on the
+                # primary path. (OB-4's exec_scope/exec_confirmed, stamped below via
+                # _execution_history_fields, deliberately stays on endpoint_scope_key
+                # -- a payload-agnostic locus for execution corroboration, NOT this.)
+                scope_key = (call_fingerprint_key(action.action_id, target, params)
                              if is_dynamic_probe(action.action_id) else None)
             except Exception:
                 scope_key = None
