@@ -3934,3 +3934,38 @@ history and training trajectories). Implementation log entry appended below afte
          to close the live-run step.
 - status: implemented + tested + documented; branch pushed; NOT merged (operator + chat-side review
          required). Live-lab re-run outstanding (instance-expiry blocker, not a code issue).
+
+### [2027-01-01 23:55 +05:00] claude-opus — OB-4 LIVE lab re-run (fresh AngularJS instance) — gate HELD (no false proven); surfaced a stored-XSS inject/render endpoint-locus FALSE-NEGATIVE (OB-6)
+- context: closes the LIVE-RUN step left outstanding at [2026-12-30 22:35]. Fresh PortSwigger "Reflected
+         XSS with AngularJS sandbox escape without strings" instance (operator-launched). Backend CONFIRMED
+         real: `[+] LLMService ready (openrouter @ ...): nvidia/nemotron-3-ultra-550b-a55b` (NOT cpu/flan-
+         t5); key sourced from gui/.env into the launch only, never logged. run_portswigger_lab.py --blind
+         --max-steps 25, PENTEST_LAB_AUTO_APPROVE_DANGEROUS=1 + PENTEST_ENABLE_SELF_SCRIPTING=1, scope
+         locked to the lab host. Log: logs/run_20270101_234450.log (370 KB, non-empty). No code changed.
+- RESULT: status=idle_paused, steps_run=16, findings_count=2, proven_findings=0, leads=2,
+         observations_count=53. Lab NOT solved (ps-lab-notsolved). Actions: 55 fetch_content, 25
+         browser_exec (23 confirmed:false, 2 confirmed:true), 15 raw_http, 2 record_finding.
+- OB-4 EXERCISED LIVE: YES — the model authored execution-class (xss) claims and real browser_exec ran.
+- CROSS-CHECK (proven vs same-endpoint engine verdict):
+  * proven_findings=0 -> SUCCESS CRITERION MET: no finding reached `proven` without a same-endpoint
+    engine confirmed:true. ZERO false positives. The rigor gate held on a live autonomous run.
+  * Both findings kept as LEAD, reason (verbatim): "finding kept as LEAD, not proven: no engine execution
+    verdict (browser_exec/OOB confirmed=true) is on record for this endpoint -- a model-authored XSS claim
+    must be corroborated by an engine that actually executed the payload, not by the finding's own prose."
+  * The 23 confirmed:false browser_exec were the AngularJS sandbox-escape attempts on the search param
+    (JS-string-literal context; the single quote is HTML-encoded to &apos; even after a backslash) ->
+    correctly never promoted. The intended search-param sandbox escape was NOT achieved.
+- HONEST NUANCE (new, surfaced ONLY by this live run — see OB-6): the 2 confirmed:true browser_exec were
+    a GENUINE stored XSS (javascript: URL in the comment `website` field; dialogs:["alert(1)"]) the engine
+    REALLY executed -- but on the RENDER endpoint /post?postId=1, while both findings named the INJECTION
+    endpoint /post/comment as affected_target. OB-4 matches same-endpoint on endpoint_scope_key (path
+    locus) and /post/comment != /post, so no verdict matched -> LEAD. FALSE NEGATIVE: a real, engine-
+    confirmed stored XSS was under-credited because stored XSS injects at one endpoint and renders/executes
+    at another. Safe direction (never a false positive), but the gate can miss a true stored-XSS positive.
+    The earlier offline verification only replayed a REFLECTED (single-endpoint) case, so this inject!=
+    render edge was never exercised before.
+- net: OB-4's no-false-proven invariant HELD and was exercised live. The true-positive->proven path was
+    NOT cleanly demonstrated live (the one engine-confirmed XSS hit the OB-6 endpoint-locus edge); the
+    offline control [2026-12-30 22:35] remains the proof of the positive path. LIVE-VERIFICATION STEP:
+    DONE (invariant held; no false positive). Branch fix/ob4-... unchanged; NOT merged (review still due).
+    Follow-up OB-6 filed for the stored-XSS inject/render endpoint-locus false negative.
